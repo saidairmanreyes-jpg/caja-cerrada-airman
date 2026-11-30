@@ -10,11 +10,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: app/package-lock.json
+
       - name: Install dependencies and build
+        working-directory: app
+        env:
+          VITE_ENABLE_KANBAN: ${{ vars.VITE_ENABLE_KANBAN || 'false' }}
         run: |
           npm ci
           npm run build
-        working-directory: app
 
       - uses: FirebaseExtended/action-hosting-deploy@v0
         with:

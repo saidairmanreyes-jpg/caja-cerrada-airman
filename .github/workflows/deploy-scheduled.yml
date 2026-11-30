@@ -1,31 +1,148 @@
-name: Scheduled Firebase Deploy (21:00 CST)
+name: Scheduled Firebase Deploy (18:00-08:00 MX)
 
 on:
+  # Programación automática en horario UTC.
+  # Referencia: America/Mexico_City es UTC-6 todo el año (sin horario de verano desde 2022).
+  #   - 18:00 hora México (CST) = 00:00 UTC del día siguiente
+  #   - 08:00 hora México (CST) = 14:00 UTC
+  #
+  # - 00:15 UTC (18:15 MX): evita la saturación de GitHub a las 00:00 UTC y despliega
+  #   todo lo acumulado durante el horario laboral (08:00-18:00).
+  # - 12:15 UTC (06:15 MX): ventana de respaldo nocturno con margen amplio antes de las 08:00.
+  schedule:
+    - cron: '15 0 * * *'   # 18:15 America/Mexico_City (00:15 UTC)
+    - cron: '15 12 * * *'  # 06:15 America/Mexico_City (12:15 UTC)
+
+  # Si ocurre un push a main dentro de la ventana 18:00-07:45 MX, despliega de inmediato.
+  # Si ocurre en horario laboral (07:46-17:59 MX), se omite y el cron de las 18:15 MX lo publica.
   push:
     branches:
       - main
-      - master
-  schedule:
-    # 03:00 UTC es equivalente a las 21:00 CST (UTC-6)
-    - cron: '0 3 * * *'
+    paths:
+      - 'app/**'
+      - '.github/workflows/deploy-scheduled.yml'
+
+  # Ejecución manual desde GitHub Actions (respetando la ventana por defecto).
   workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: 'Forzar despliegue fuera de la ventana 18:00-08:00 MX (solo emergencias)'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: firebase-hosting-live
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  deployments: read
 
 jobs:
-  build_and_deploy:
+  check-deploy-window:
+    name: Validar ventana horaria (18:00-08:00 MX)
     runs-on: ubuntu-latest
+    outputs:
+      should_deploy: ${{ steps.guard.outputs.should_deploy }}
+      mx_time: ${{ steps.guard.outputs.mx_time }}
+      reason: ${{ steps.guard.outputs.reason }}
+
+    steps:
+      - name: Evaluar horario local de México y cambios pendientes
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_DEPLOY: ${{ inputs.force_deploy || false }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          MX_TIME=$(TZ="America/Mexico_City" date +"%Y-%m-%d %H:%M:%S %Z")
+          MX_HOUR=$((10#$(TZ="America/Mexico_City" date +"%H")))
+          MX_MIN=$((10#$(TZ="America/Mexico_City" date +"%M")))
+          MX_TOTAL_MIN=$((MX_HOUR * 60 + MX_MIN))
+
+          echo "Hora actual en México (America/Mexico_City): $MX_TIME"
+          echo "mx_time=$MX_TIME" >> "$GITHUB_OUTPUT"
+
+          # Ventana permitida: 18:00 (1080 min) hasta 07:45 (465 min).
+          # El corte a las 07:45 asegura que compilación y publicación terminen antes de las 08:00 AM.
+          IN_WINDOW=false
+          if [ "$MX_TOTAL_MIN" -ge 1080 ] || [ "$MX_TOTAL_MIN" -le 465 ]; then
+            IN_WINDOW=true
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$FORCE_DEPLOY" = "true" ]; then
+            echo "Despliegue forzado manualmente (emergencia)."
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+            echo "reason=Despliegue forzado manualmente" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$IN_WINDOW" != "true" ]; then
+            MSG="Fuera de ventana permitida (18:00-07:45 CST). Hora MX: $MX_TIME. El despliegue se ejecutará automáticamente a las 18:15 CST."
+            echo "$MSG"
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            echo "reason=$MSG" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # En ejecuciones por schedule, evitar despliegues redundantes si HEAD ya fue desplegado
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            DEPLOYMENTS=$(gh api "repos/${GITHUB_REPOSITORY}/deployments?environment=production&per_page=10" 2>/dev/null || echo "[]")
+            LAST_DEPLOYED_SHA=""
+            for ROW in $(echo "$DEPLOYMENTS" | jq -r 'if type == "array" then .[] | "\(.id):\(.sha)" else empty end'); do
+              DEP_ID="${ROW%%:*}"
+              DEP_SHA="${ROW##*:}"
+              STATE=$(gh api "repos/${GITHUB_REPOSITORY}/deployments/${DEP_ID}/statuses?per_page=1" --jq '.[0].state // ""' 2>/dev/null || echo "")
+              if [ "$STATE" = "success" ]; then
+                LAST_DEPLOYED_SHA="$DEP_SHA"
+                break
+              fi
+            done
+
+            if [ -n "$LAST_DEPLOYED_SHA" ] && [ "$LAST_DEPLOYED_SHA" = "$CURRENT_SHA" ]; then
+              MSG="Sin cambios nuevos desde el último despliegue exitoso ($CURRENT_SHA). Se omite despliegue redundante."
+              echo "$MSG"
+              echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+              echo "reason=$MSG" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          MSG="Dentro de la ventana permitida (18:00-07:45 CST). Iniciando compilación y despliegue."
+          echo "$MSG"
+          echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+          echo "reason=$MSG" >> "$GITHUB_OUTPUT"
+
+  build_and_deploy:
+    name: Compilar y publicar en Firebase Hosting
+    needs: check-deploy-window
+    if: needs.check-deploy-window.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://airman-wms-2026.web.app
+
     steps:
       - uses: actions/checkout@v4
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: app/package-lock.json
 
       - name: Install dependencies and build app
+        working-directory: app
+        env:
+          VITE_ENABLE_KANBAN: ${{ vars.VITE_ENABLE_KANBAN || 'false' }}
         run: |
           npm ci
           npm run build
-        working-directory: app
 
       - name: Deploy to Firebase Hosting
         uses: FirebaseExtended/action-hosting-deploy@v0

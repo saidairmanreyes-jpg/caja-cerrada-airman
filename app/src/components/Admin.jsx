@@ -9,6 +9,7 @@ import AuthorizedPersonnelManager from './AuthorizedPersonnelManager'
 import StandardsManager from './StandardsManager'
 import MassLabelPrinting from './MassLabelPrinting'
 import { useAuth } from '../context/AuthContext'
+import { FEATURE_FLAGS, KANBAN_PERMISSION_KEYS } from '../config/featureFlags'
 
 // ─── Permission config ───────────────────────────────────────────────────────
 const PERMISSION_GROUPS = [
@@ -69,17 +70,21 @@ const PERMISSION_GROUPS = [
       { key: 'maquila_capture', label: 'CAPTURA' },
     ]
   },
-  {
-    id: 'kanban',
-    label: 'KANBAN',
-    description: 'PRODUCCIÓN Y REABASTECIMIENTO TIPO PULL',
-    color: '#0ea5e9',
-    items: [
-      { key: 'kanban_view', label: '1. SOLO CONSULTA (VISUALIZACIÓN GENERAL)' },
-      { key: 'kanban_edit', label: '2. EDICIÓN (CARGA, MODIFICACIÓN Y CANCELACIONES JUSTIFICADAS)' },
-      { key: 'kanban_authorize_planning', label: '3. 🔐 AUTORIZACIÓN DE PLANEACIÓN (BUZÓN OP Y RECHAZOS)' },
-    ]
-  },
+  ...(FEATURE_FLAGS.KANBAN_ENABLED
+    ? [
+        {
+          id: 'kanban',
+          label: 'KANBAN',
+          description: 'PRODUCCIÓN Y REABASTECIMIENTO TIPO PULL',
+          color: '#0ea5e9',
+          items: [
+            { key: 'kanban_view', label: '1. SOLO CONSULTA (VISUALIZACIÓN GENERAL)' },
+            { key: 'kanban_edit', label: '2. EDICIÓN (CARGA, MODIFICACIÓN Y CANCELACIONES JUSTIFICADAS)' },
+            { key: 'kanban_authorize_planning', label: '3. 🔐 AUTORIZACIÓN DE PLANEACIÓN (BUZÓN OP Y RECHAZOS)' },
+          ]
+        },
+      ]
+    : []),
   {
     id: 'admin',
     label: 'ADMINISTRACIÓN',
@@ -267,8 +272,12 @@ function WorkerPermissionCard({ worker, onSaved }) {
     setResetting(false)
   }
 
-  const enabledCount = Object.values(permissions).filter(v => v === true).length
-  const totalPermissions = Object.keys(DEFAULT_WORKER_PERMISSIONS).length
+  const hiddenPermissionKeys = FEATURE_FLAGS.KANBAN_ENABLED ? [] : KANBAN_PERMISSION_KEYS
+  const visiblePermissionKeys = Object.keys(DEFAULT_WORKER_PERMISSIONS).filter(
+    key => !hiddenPermissionKeys.includes(key)
+  )
+  const enabledCount = visiblePermissionKeys.filter(key => permissions[key] === true).length
+  const totalPermissions = visiblePermissionKeys.length
 
   return (
     <div style={{

@@ -10,9 +10,12 @@ import PickingQueue from './components/PickingQueue'
 import ExternalProcesses from './components/ExternalProcesses'
 import Login from './components/Login'
 import Maquila from './components/Maquila'
-import KanbanModule from './components/kanban/KanbanModule'
 import { useAuth } from './context/AuthContext'
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
+import { FEATURE_FLAGS } from './config/featureFlags'
+
+// Módulo KANBAN resguardado mediante carga diferida + feature flag (sin eliminar código)
+const KanbanModule = lazy(() => import('./components/kanban/KanbanModule'))
 
 
 export default function App() {
@@ -28,9 +31,21 @@ export default function App() {
     ...(hasPermission('external_processes') ? [{ id: 'external_processes', label: 'PROCESOS EXTERNOS', icon: '🧵' }] : []),
     ...(hasPermission('inventory') ? [{ id: 'inventory', label: 'INVENTARIO', icon: '🏢' }] : []),
     ...(hasPermission('maquila') ? [{ id: 'maquila', label: 'MAQUILA', icon: '✂️' }] : []),
-    ...(hasPermission('kanban') ? [{ id: 'kanban', label: 'KANBAN', icon: '📋' }] : []),
+    ...(FEATURE_FLAGS.KANBAN_ENABLED && hasPermission('kanban') ? [{ id: 'kanban', label: 'KANBAN', icon: '📋' }] : []),
     ...(hasAnyAdminPermission ? [{ id: 'admin', label: 'ADMIN', icon: '⚙️' }] : []),
   ]
+
+  useEffect(() => {
+    if (!FEATURE_FLAGS.KANBAN_ENABLED) {
+      const path = window.location.pathname.toLowerCase()
+      const hash = window.location.hash.toLowerCase()
+      const params = new URLSearchParams(window.location.search)
+      const tabParam = (params.get('tab') || '').toLowerCase()
+      if (path.includes('kanban') || hash.includes('kanban') || tabParam.includes('kanban')) {
+        window.history.replaceState(null, '', '/')
+      }
+    }
+  }, [])
 
   useEffect(() => {
     if (navItems.length > 0 && !navItems.find(t => t.id === activeTab)) {
@@ -211,7 +226,17 @@ export default function App() {
             {activeTab === 'external_processes' && <ExternalProcesses />}
             {activeTab === 'inventory' && <Inventory />}
             {activeTab === 'maquila' && <Maquila />}
-            {activeTab === 'kanban' && <KanbanModule />}
+            {FEATURE_FLAGS.KANBAN_ENABLED && activeTab === 'kanban' && (
+              <Suspense
+                fallback={
+                  <div style={{ textAlign: 'center', padding: '3rem', color: '#64748b', fontWeight: 900, textTransform: 'uppercase' }}>
+                    CARGANDO MÓDULO KANBAN...
+                  </div>
+                }
+              >
+                <KanbanModule />
+              </Suspense>
+            )}
             {activeTab === 'admin' && <Admin />}
           </div>
         </main>

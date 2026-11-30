@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useState } from 'react'
 import { auth, db } from '../firebase'
 import { onAuthStateChanged, signOut } from 'firebase/auth'
 import { doc, getDoc, setDoc, onSnapshot } from 'firebase/firestore'
+import { FEATURE_FLAGS, KANBAN_PERMISSION_KEYS } from '../config/featureFlags'
 
 const AuthContext = createContext({})
 
@@ -138,6 +139,9 @@ export function AuthProvider({ children }) {
    * @param {string} key - e.g. 'order_status', 'admin_catalog', etc.
    */
   const hasPermission = (key) => {
+    if (!FEATURE_FLAGS.KANBAN_ENABLED && KANBAN_PERMISSION_KEYS.includes(key)) {
+      return false
+    }
     if (!profile) return false
     if (profile.role === 'master') return true
     return profile.permissions?.[key] === true
