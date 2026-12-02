@@ -9,8 +9,17 @@ import * as XLSX from 'xlsx'
 import { Search, Printer, Download, Plus, Trash2, Lock, X, FileText, QrCode, LayoutDashboard, DollarSign, AlertTriangle, Bell, CheckCircle, Clock, Package, Truck, Send } from 'lucide-react'
 
 const STRICT_QR_REGEX = /^EXT-(ARR|SER|BOR|REC)-([A-Z0-9]+(?:-[A-Z0-9]+)*)-(\d{3,})$/
-const ONE_DAY_MS = 24 * 60 * 60 * 1000
-const TWO_DAYS_MS = 48 * 60 * 60 * 1000
+const ONE_BUSINESS_DAY_MS = 24 * 60 * 60 * 1000
+
+// Reglas de SLA máximo en días hábiles (Lunes a Viernes) por submódulo
+const SECTION_SLA_CONFIG = {
+  RECOLECCION: { maxBusinessDays: 2, warningBusinessDays: 1, label: 'Máx. 2 días hábiles (L-V)' },
+  ARREGLOS:    { maxBusinessDays: 7, warningBusinessDays: 5, label: 'Máx. 7 días hábiles (L-V)' },
+  BORDADO:     { maxBusinessDays: 7, warningBusinessDays: 5, label: 'Máx. 7 días hábiles (L-V)' },
+  SERIGRAFIA:  { maxBusinessDays: 11, warningBusinessDays: 8, label: 'Máx. 11 días hábiles (L-V)' },
+}
+
+const getSectionSlaConfig = (section) => SECTION_SLA_CONFIG[section] || SECTION_SLA_CONFIG.ARREGLOS
 
 const SECTION_LABELS = {
   ARREGLOS: 'ARREGLOS',
@@ -25,30 +34,98 @@ const formatDateDDMMYYYY = (dateInput) => {
   return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`
 }
 
-const formatDuration = (ms) => {
-  if (typeof ms !== 'number' || isNaN(ms) || ms < 0) return '—'
-  const totalMins = Math.floor(ms / 60000)
-  if (totalMins < 60) return `${Math.max(1, totalMins)}m`
-  const totalHours = Math.floor(totalMins / 60)
-  const mins = totalMins % 60
-  if (totalHours < 24) return mins > 0 ? `${totalHours}h ${mins}m` : `${totalHours}h`
-  const days = Math.floor(totalHours / 24)
-  const remHours = totalHours % 24
-  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`
+/**
+ * Calcula el tiempo transcurrido en milisegundos contando EXCLUSIVAMENTE
+ * días hábiles de lunes a viernes (excluye por completo sábados y domingos).
+ */
+const calculateBusinessMs = (startInput, endInput) => {
+  if (!startInput || !endInput) return null
+  const start = new Date(startInput)
+  const end = new Date(endInput)
+  if (isNaN(start.getTime()) || isNaN(end.getTime())) return null
+  if (end <= start) return 0
+
+  let totalMs = 0
+  let cursor = new Date(start.getTime())
+  let safetyDays = 0
+
+  while (cursor < end && safetyDays < 3650) {
+    const dayOfWeek = cursor.getDay() // 0 = Domingo, 1..5 = Lunes..Viernes, 6 = Sábado
+    const nextMidnight = new Date(
+      cursor.getFullYear(),
+      cursor.getMonth(),
+      cursor.getDate() + 1,
+      0, 0, 0, 0
+    )
+    const segmentEnd = nextMidnight < end ? nextMidnight : end
+
+    if (dayOfWeek >= 1 && dayOfWeek <= 5) {
+      totalMs += (segmentEnd.getTime() - cursor.getTime())
+    }
+
+    cursor = segmentEnd
+    safetyDays += 1
+  }
+
+  return totalMs
 }
 
-// Umbrales definidos: <= 1 día a tiempo, entre 1 y 2 días en seguimiento, >= 2 días en rojo
-const getReactionSla = (ms) => {
-  if (typeof ms !== 'number' || isNaN(ms) || ms < 0) {
+const formatBusinessDuration = (ms) => {
+  if (typeof ms !== 'number' || isNaN(ms) || ms < 0) return '—'
+  if (ms === 0) return '0m háb.'
+  const totalMins = Math.floor(ms / 60000)
+  if (totalMins < 60) return `${Math.max(1, totalMins)}m háb.`
+  const totalHours = Math.floor(totalMins / 60)
+  const mins = totalMins % 60
+  if (totalHours < 24) return mins > 0 ? `${totalHours}h ${mins}m háb.` : `${totalHours}h háb.`
+  const days = Math.floor(totalHours / 24)
+  const remHours = totalHours % 24
+  return remHours > 0 ? `${days}d ${remHours}h háb.` : `${days}d háb.`
+}
+
+// Semáforo dinámico en días hábiles (L-V) según submódulo activo
+const getReactionSla = (businessMs, section, isCompleted = false) => {
+  const cfg = getSectionSlaConfig(section)
+  const maxMs = cfg.maxBusinessDays * ONE_BUSINESS_DAY_MS
+  const warnMs = cfg.warningBusinessDays * ONE_BUSINESS_DAY_MS
+
+  if (typeof businessMs !== 'number' || isNaN(businessMs) || businessMs < 0) {
     return { level: 'ontime', label: 'A TIEMPO', color: '#22c55e', bg: 'rgba(34,197,94,0.14)', border: 'rgba(34,197,94,0.35)' }
   }
-  if (ms >= TWO_DAYS_MS) {
-    return { level: 'overdue', label: 'REZAGADO (+2 DÍAS)', color: '#ef4444', bg: 'rgba(239,68,68,0.18)', border: 'rgba(239,68,68,0.5)' }
+  if (businessMs > maxMs) {
+    return {
+      level: 'overdue',
+      label: `RETRASO (>${cfg.maxBusinessDays}D HÁB.)`,
+      color: '#ef4444',
+      bg: 'rgba(239,68,68,0.18)',
+      border: 'rgba(239,68,68,0.5)'
+    }
   }
-  if (ms >= ONE_DAY_MS) {
-    return { level: 'warning', label: '+1 DÍA', color: '#f59e0b', bg: 'rgba(245,158,11,0.15)', border: 'rgba(245,158,11,0.4)' }
+  if (isCompleted) {
+    return {
+      level: 'ontime',
+      label: 'A TIEMPO (EN SLA)',
+      color: '#22c55e',
+      bg: 'rgba(34,197,94,0.14)',
+      border: 'rgba(34,197,94,0.35)'
+    }
   }
-  return { level: 'ontime', label: 'A TIEMPO', color: '#22c55e', bg: 'rgba(34,197,94,0.14)', border: 'rgba(34,197,94,0.35)' }
+  if (businessMs > warnMs) {
+    return {
+      level: 'warning',
+      label: `POR VENCER (${cfg.warningBusinessDays}-${cfg.maxBusinessDays}D)`,
+      color: '#f59e0b',
+      bg: 'rgba(245,158,11,0.15)',
+      border: 'rgba(245,158,11,0.4)'
+    }
+  }
+  return {
+    level: 'ontime',
+    label: 'A TIEMPO',
+    color: '#22c55e',
+    bg: 'rgba(34,197,94,0.14)',
+    border: 'rgba(34,197,94,0.35)'
+  }
 }
 
 const parseRecoleccionMeta = (record) => {
@@ -1001,8 +1078,8 @@ export default function ExternalProcesses() {
         setShowCancelledOnly(false)
         setMonitorStageTab('en_transito')
 
-        const reactionMs = targetRecord.created_at ? (new Date(nowIso).getTime() - new Date(targetRecord.created_at).getTime()) : null
-        const reactionStr = reactionMs !== null ? ` · Tiempo de reacción: ${formatDuration(reactionMs)}` : ''
+        const reactionMs = calculateBusinessMs(targetRecord.created_at, nowIso)
+        const reactionStr = reactionMs !== null ? ` · Tiempo hábil a salida: ${formatBusinessDuration(reactionMs)}` : ''
 
         playBeep('success')
         setScanFeedback({
@@ -1055,8 +1132,11 @@ export default function ExternalProcesses() {
         setShowCancelledOnly(false)
         setMonitorStageTab('recepcion')
 
-        const transitMs = targetRecord.fecha_salida ? (new Date(nowIso).getTime() - new Date(targetRecord.fecha_salida).getTime()) : null
-        const transitStr = transitMs !== null ? ` · Tiempo desde salida: ${formatDuration(transitMs)}` : ''
+        const totalCycleMs = calculateBusinessMs(targetRecord.created_at, nowIso)
+        const transitMs = calculateBusinessMs(targetRecord.fecha_salida, nowIso)
+        const transitStr = totalCycleMs !== null
+          ? ` · Ciclo hábil total: ${formatBusinessDuration(totalCycleMs)}${transitMs !== null ? ` (en ruta: ${formatBusinessDuration(transitMs)})` : ''}`
+          : ''
 
         playBeep('success')
         setScanFeedback({
@@ -1489,15 +1569,21 @@ export default function ExternalProcesses() {
         ? enTransitoRecords
         : recepcionRecords
 
-  // Contadores de rezago (>= 2 días sin 1er Scan o sin 2do Scan)
+  // Regla SLA dinámica en días hábiles (L-V) para el submódulo activo
+  const activeSlaConfig = getSectionSlaConfig(activeSection)
+  const activeSlaMaxMs = activeSlaConfig.maxBusinessDays * ONE_BUSINESS_DAY_MS
+
+  // Contadores de rezago en días hábiles (L-V) exclusivos del submódulo activo
+  // Hito 1 (Sin 1er Scan): Captura/Impresión -> Hoy
   const overdueNoFirstScanCount = capturadosRecords.filter(r => {
-    if (!r.created_at) return false
-    return (nowTick - new Date(r.created_at).getTime()) >= TWO_DAYS_MS
+    const ms = calculateBusinessMs(r.created_at, nowTick)
+    return ms !== null && ms > activeSlaMaxMs
   }).length
 
+  // Hito 2 (Con 1er Scan, sin 2do Scan): Acumulado Captura/Impresión -> Hoy contra el SLA máximo hábil
   const overdueNoSecondScanCount = enTransitoRecords.filter(r => {
-    if (!r.fecha_salida) return false
-    return (nowTick - new Date(r.fecha_salida).getTime()) >= TWO_DAYS_MS
+    const ms = calculateBusinessMs(r.created_at || r.fecha_salida, nowTick)
+    return ms !== null && ms > activeSlaMaxMs
   }).length
 
   // Summary Metrics (Excluyendo órdenes canceladas para que los KPIs reflejen solo pedidos activos/completados)
@@ -1506,20 +1592,20 @@ export default function ExternalProcesses() {
   const totalPiecesCount = activeFilteredRecords.reduce((acc, curr) => acc + (curr.total_piezas || 0), 0)
   const totalCostSum = activeFilteredRecords.reduce((acc, curr) => acc + (curr.total_cost || 0), 0)
 
-  // Métricas promedio de tiempo de reacción
+  // Métricas promedio de tiempo de reacción en días hábiles (L-V)
   const firstScanDurations = activeFilteredRecords
     .filter(r => r.created_at && r.fecha_salida)
-    .map(r => new Date(r.fecha_salida).getTime() - new Date(r.created_at).getTime())
-    .filter(ms => ms >= 0)
+    .map(r => calculateBusinessMs(r.created_at, r.fecha_salida))
+    .filter(ms => ms !== null && ms >= 0)
   const avgFirstScanMs = firstScanDurations.length > 0
     ? firstScanDurations.reduce((a, b) => a + b, 0) / firstScanDurations.length
     : null
 
   const totalCycleDurations = activeFilteredRecords
-    .filter(r => r.fecha_salida && r.fecha_recepcion)
-    .map(r => new Date(r.fecha_recepcion).getTime() - new Date(r.fecha_salida).getTime())
-    .filter(ms => ms >= 0)
-  const avgSecondScanMs = totalCycleDurations.length > 0
+    .filter(r => r.created_at && r.fecha_recepcion)
+    .map(r => calculateBusinessMs(r.created_at, r.fecha_recepcion))
+    .filter(ms => ms !== null && ms >= 0)
+  const avgTotalCycleMs = totalCycleDurations.length > 0
     ? totalCycleDurations.reduce((a, b) => a + b, 0) / totalCycleDurations.length
     : null
 
@@ -2254,7 +2340,7 @@ export default function ExternalProcesses() {
               </div>
               {(overdueNoFirstScanCount + overdueNoSecondScanCount) > 0 && (
                 <span style={{ display: 'inline-block', marginTop: '0.35rem', fontSize: '0.62rem', fontWeight: 900, color: '#f87171', background: 'rgba(239,68,68,0.15)', border: '1px solid rgba(239,68,68,0.35)', padding: '0.15rem 0.5rem', borderRadius: '0.4rem' }}>
-                  🚨 {overdueNoFirstScanCount + overdueNoSecondScanCount} REZAGADA(S) ≥ 2 DÍAS
+                  🚨 {overdueNoFirstScanCount + overdueNoSecondScanCount} REZAGADA(S) &gt; {activeSlaConfig.maxBusinessDays}D HÁB.
                 </span>
               )}
             </div>
@@ -2265,7 +2351,7 @@ export default function ExternalProcesses() {
                 <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.6rem', marginTop: '0.2rem' }}>
                   <p style={{ fontSize: '1.75rem', fontWeight: 1000, color: overdueNoFirstScanCount > 0 ? '#ef4444' : '#f59e0b', margin: 0 }}>{capturadosRecords.length}</p>
                   <span style={{ fontSize: '0.68rem', color: overdueNoFirstScanCount > 0 ? '#f87171' : '#94a3b8', fontWeight: 900 }}>
-                    {overdueNoFirstScanCount > 0 ? `${overdueNoFirstScanCount} EN ROJO (+2D)` : 'A TIEMPO (≤1D)'}
+                    {overdueNoFirstScanCount > 0 ? `${overdueNoFirstScanCount} EN ROJO (>${activeSlaConfig.maxBusinessDays}D HÁB.)` : `EN SLA (≤${activeSlaConfig.maxBusinessDays}D HÁB.)`}
                   </span>
                 </div>
               </div>
@@ -2277,15 +2363,15 @@ export default function ExternalProcesses() {
             )}
 
             <div style={{ background: 'rgba(15,23,42,0.6)', padding: '1.25rem', borderRadius: '1.25rem', border: '1px solid rgba(255,255,255,0.08)' }}>
-              <span style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase' }}>TIEMPO PROM. REACCIÓN</span>
+              <span style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase' }}>TIEMPO PROM. HÁBIL (L-V)</span>
               <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.6rem', marginTop: '0.2rem', flexWrap: 'wrap' }}>
-                <p style={{ fontSize: '1.5rem', fontWeight: 1000, color: avgFirstScanMs !== null ? getReactionSla(avgFirstScanMs).color : '#64748b', margin: 0 }}>
-                  {avgFirstScanMs !== null ? formatDuration(avgFirstScanMs) : '—'}
+                <p style={{ fontSize: '1.5rem', fontWeight: 1000, color: avgFirstScanMs !== null ? getReactionSla(avgFirstScanMs, activeSection).color : '#64748b', margin: 0 }}>
+                  {avgFirstScanMs !== null ? formatBusinessDuration(avgFirstScanMs) : '—'}
                 </p>
-                <span style={{ fontSize: '0.65rem', color: '#94a3b8', fontWeight: 800 }}>1er Scan</span>
+                <span style={{ fontSize: '0.65rem', color: '#94a3b8', fontWeight: 800 }}>Captura → 1er Scan</span>
               </div>
               <span style={{ display: 'block', marginTop: '0.25rem', fontSize: '0.65rem', color: '#64748b', fontWeight: 800 }}>
-                Salida → Recepción: <b style={{ color: avgSecondScanMs !== null ? getReactionSla(avgSecondScanMs).color : '#94a3b8' }}>{avgSecondScanMs !== null ? formatDuration(avgSecondScanMs) : '—'}</b>
+                Ciclo total (2do Scan): <b style={{ color: avgTotalCycleMs !== null ? getReactionSla(avgTotalCycleMs, activeSection, true).color : '#94a3b8' }}>{avgTotalCycleMs !== null ? formatBusinessDuration(avgTotalCycleMs) : '—'}</b>
               </span>
             </div>
 
@@ -2295,7 +2381,7 @@ export default function ExternalProcesses() {
                 <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.6rem', marginTop: '0.2rem' }}>
                   <p style={{ fontSize: '1.75rem', fontWeight: 1000, color: overdueNoSecondScanCount > 0 ? '#ef4444' : '#10b981', margin: 0 }}>{enTransitoRecords.length}</p>
                   <span style={{ fontSize: '0.68rem', color: overdueNoSecondScanCount > 0 ? '#f87171' : '#34d399', fontWeight: 900 }}>
-                    {overdueNoSecondScanCount > 0 ? `${overdueNoSecondScanCount} EN ROJO (+2D)` : `${recepcionRecords.length} RECIBIDAS`}
+                    {overdueNoSecondScanCount > 0 ? `${overdueNoSecondScanCount} EN ROJO (>${activeSlaConfig.maxBusinessDays}D HÁB.)` : `${recepcionRecords.length} RECIBIDAS`}
                   </span>
                 </div>
               </div>
@@ -2513,7 +2599,7 @@ export default function ExternalProcesses() {
                     </span>
                     {stage.overdue > 0 && (
                       <span style={{ fontSize: '0.58rem', fontWeight: 900, color: '#f87171', background: 'rgba(239,68,68,0.2)', border: '1px solid rgba(239,68,68,0.45)', padding: '1px 6px', borderRadius: '999px', whiteSpace: 'nowrap' }}>
-                        🚨 {stage.overdue} (+2D)
+                        🚨 {stage.overdue} (&gt;{activeSlaConfig.maxBusinessDays}D HÁB.)
                       </span>
                     )}
                   </div>
@@ -2546,7 +2632,11 @@ export default function ExternalProcesses() {
                 </span>
               </span>
               <span style={{ fontSize: '0.68rem', color: '#94a3b8', fontWeight: 800 }}>
-                SLA: <b style={{ color: '#22c55e' }}>≤1 día a tiempo</b> · <b style={{ color: '#f59e0b' }}>1-2 días</b> · <b style={{ color: '#ef4444' }}>≥2 días rojo</b>
+                SLA ({SECTION_LABELS[activeSection] || activeSection}):{' '}
+                <b style={{ color: '#e2e8f0' }}>{activeSlaConfig.label}</b> ·{' '}
+                <b style={{ color: '#22c55e' }}>≤{activeSlaConfig.warningBusinessDays}d a tiempo</b> ·{' '}
+                <b style={{ color: '#f59e0b' }}>{activeSlaConfig.warningBusinessDays}-{activeSlaConfig.maxBusinessDays}d por vencer</b> ·{' '}
+                <b style={{ color: '#ef4444' }}>&gt;{activeSlaConfig.maxBusinessDays}d retraso</b>
               </span>
             </div>
 
@@ -2584,18 +2674,18 @@ export default function ExternalProcesses() {
                       <div style={{ minWidth: 0 }}>PEDIDO / CLIENTE / QR</div>
                       <div style={{ minWidth: 0 }}>{isRecSection ? 'PROVEEDOR / # COTIZACIÓN' : 'PROVEEDOR'}</div>
                       <div style={{ minWidth: 0 }}>{isRecSection ? 'PROCESO / MÉTODO DE PAGO' : 'PROCESO(S) / PIEZAS'}</div>
-                      {stageKey === 'capturados' && <div style={{ minWidth: 0 }}>CAPTURA / ESPERA SIN 1ER SCAN</div>}
+                      {stageKey === 'capturados' && <div style={{ minWidth: 0 }}>CAPTURA / ESPERA HÁBIL (L-V)</div>}
                       {stageKey === 'en_transito' && (
                         <>
                           <div style={{ minWidth: 0 }}>SALIDA (1ER SCAN)</div>
-                          <div style={{ minWidth: 0 }}>TIEMPO EN RUTA (SIN 2DO SCAN)</div>
+                          <div style={{ minWidth: 0 }}>ACUMULADO HÁBIL / RUTA (L-V)</div>
                         </>
                       )}
                       {stageKey === 'recepcion' && (
                         <>
                           <div style={{ minWidth: 0 }}>SALIDA (1ER SCAN)</div>
                           <div style={{ minWidth: 0 }}>RECEPCIÓN (2DO SCAN)</div>
-                          <div style={{ minWidth: 0 }}>TIEMPOS DE REACCIÓN</div>
+                          <div style={{ minWidth: 0 }}>CICLO HÁBIL TOTAL (L-V)</div>
                         </>
                       )}
                       {stageKey === 'cancelados' && (
@@ -2632,19 +2722,25 @@ export default function ExternalProcesses() {
                                   ? 'PEND. ASIGNACIÓN'
                                   : 'POR ENTREGAR'
 
-                          const createdMs = r.created_at ? new Date(r.created_at).getTime() : null
-                          const salidaMs = r.fecha_salida ? new Date(r.fecha_salida).getTime() : null
-                          const recepcionMs = r.fecha_recepcion ? new Date(r.fecha_recepcion).getTime() : null
+                          const rowSection = r.section || activeSection
 
-                          const waitFirstScanMs = createdMs ? ((salidaMs || nowTick) - createdMs) : null
-                          const transitSecondScanMs = salidaMs ? ((recepcionMs || nowTick) - salidaMs) : null
-                          const totalCycleMs = (createdMs && recepcionMs) ? (recepcionMs - createdMs) : null
+                          // Hito 1 -> Hito 2 (o Hoy si aún no hay 1er Scan) en días hábiles L-V
+                          const captureToFirstScanMs = calculateBusinessMs(r.created_at, r.fecha_salida || nowTick)
+                          // Hito 1 -> Hoy (acumulado hábil para órdenes en tránsito antes del 2do Scan)
+                          const accumulatedToNowMs = calculateBusinessMs(r.created_at || r.fecha_salida, nowTick)
+                          // Hito 2 -> Hito 3 (o Hoy si aún no hay 2do Scan) en días hábiles L-V
+                          const transitSinceFirstScanMs = r.fecha_salida ? calculateBusinessMs(r.fecha_salida, r.fecha_recepcion || nowTick) : null
+                          // Hito 1 -> Hito 3 (ciclo hábil completo detenido al 2do Scan)
+                          const totalCycleMs = (r.created_at && r.fecha_recepcion) ? calculateBusinessMs(r.created_at, r.fecha_recepcion) : null
 
-                          const firstScanSla = getReactionSla(waitFirstScanMs)
-                          const transitSla = getReactionSla(transitSecondScanMs)
+                          const firstScanSla = getReactionSla(captureToFirstScanMs, rowSection, false)
+                          const accumulatedSla = getReactionSla(accumulatedToNowMs, rowSection, false)
+                          const completedCycleSla = getReactionSla(totalCycleMs, rowSection, true)
+
                           const isRowOverdue =
                             (stageKey === 'capturados' && firstScanSla.level === 'overdue') ||
-                            (stageKey === 'en_transito' && transitSla.level === 'overdue')
+                            (stageKey === 'en_transito' && accumulatedSla.level === 'overdue') ||
+                            (stageKey === 'recepcion' && completedCycleSla.level === 'overdue')
 
                           const recMeta = isRecSection ? parseRecoleccionMeta(r) : null
 
@@ -2722,7 +2818,7 @@ export default function ExternalProcesses() {
                                     {r.created_at ? new Date(r.created_at).toLocaleString('es-MX', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—'}
                                   </div>
                                   <div style={{ marginTop: '0.25rem', display: 'inline-flex', alignItems: 'center', gap: '0.35rem', padding: '0.2rem 0.5rem', borderRadius: '0.45rem', background: firstScanSla.bg, border: `1px solid ${firstScanSla.border}`, color: firstScanSla.color, fontSize: '0.64rem', fontWeight: 1000 }}>
-                                    <Clock size={12} /> {formatDuration(waitFirstScanMs)} · {firstScanSla.label}
+                                    <Clock size={12} /> {formatBusinessDuration(captureToFirstScanMs)} · {firstScanSla.label}
                                   </div>
                                   <div style={{ fontSize: '0.58rem', color: firstScanSla.level === 'overdue' ? '#f87171' : '#64748b', fontWeight: 800, marginTop: '2px', textTransform: 'uppercase' }}>
                                     SIN 1ER ESCANEO DE LOGÍSTICA
@@ -2739,19 +2835,19 @@ export default function ExternalProcesses() {
                                     <div style={{ fontSize: '0.62rem', color: '#94a3b8', fontWeight: 800, textTransform: 'uppercase', marginTop: '2px' }}>
                                       {r.user_salida || '—'}
                                     </div>
-                                    {waitFirstScanMs !== null && (
-                                      <div style={{ fontSize: '0.6rem', color: firstScanSla.color, fontWeight: 800, marginTop: '2px' }}>
-                                        Reacción 1er Scan: {formatDuration(waitFirstScanMs)}
+                                    {captureToFirstScanMs !== null && (
+                                      <div style={{ fontSize: '0.6rem', color: '#94a3b8', fontWeight: 800, marginTop: '2px' }}>
+                                        Captura → 1er Scan: <b style={{ color: '#e2e8f0' }}>{formatBusinessDuration(captureToFirstScanMs)}</b>
                                       </div>
                                     )}
                                   </div>
 
                                   <div style={{ minWidth: 0 }}>
-                                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', padding: '0.22rem 0.55rem', borderRadius: '0.45rem', background: transitSla.bg, border: `1px solid ${transitSla.border}`, color: transitSla.color, fontSize: '0.66rem', fontWeight: 1000 }}>
-                                      <Clock size={12} /> {formatDuration(transitSecondScanMs)} · {transitSla.label}
+                                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', padding: '0.22rem 0.55rem', borderRadius: '0.45rem', background: accumulatedSla.bg, border: `1px solid ${accumulatedSla.border}`, color: accumulatedSla.color, fontSize: '0.66rem', fontWeight: 1000 }}>
+                                      <Clock size={12} /> {formatBusinessDuration(accumulatedToNowMs)} · {accumulatedSla.label}
                                     </div>
-                                    <div style={{ fontSize: '0.58rem', color: transitSla.level === 'overdue' ? '#f87171' : '#64748b', fontWeight: 800, marginTop: '3px', textTransform: 'uppercase' }}>
-                                      PENDIENTE DE 2DO SCAN
+                                    <div style={{ fontSize: '0.6rem', color: '#94a3b8', fontWeight: 800, marginTop: '3px' }}>
+                                      Desde 1er Scan: <b style={{ color: '#e2e8f0' }}>{formatBusinessDuration(transitSinceFirstScanMs)}</b>
                                     </div>
                                   </div>
                                 </>
@@ -2773,9 +2869,15 @@ export default function ExternalProcesses() {
                                   </div>
 
                                   <div style={{ minWidth: 0, fontSize: '0.64rem', fontWeight: 900, lineHeight: 1.4 }}>
-                                    <div style={{ color: firstScanSla.color }}>1er Scan: {formatDuration(waitFirstScanMs)}</div>
-                                    <div style={{ color: transitSla.color }}>En Ruta: {formatDuration(transitSecondScanMs)}</div>
-                                    <div style={{ color: '#e2e8f0' }}>Total: {formatDuration(totalCycleMs)}</div>
+                                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', padding: '0.18rem 0.5rem', borderRadius: '0.4rem', background: completedCycleSla.bg, border: `1px solid ${completedCycleSla.border}`, color: completedCycleSla.color, marginBottom: '3px' }}>
+                                      <Clock size={11} /> {formatBusinessDuration(totalCycleMs)} · {completedCycleSla.label}
+                                    </div>
+                                    <div style={{ color: '#94a3b8', fontSize: '0.6rem' }}>
+                                      Captura→1er: <b style={{ color: '#e2e8f0' }}>{formatBusinessDuration(captureToFirstScanMs)}</b>
+                                    </div>
+                                    <div style={{ color: '#94a3b8', fontSize: '0.6rem' }}>
+                                      1er→2do: <b style={{ color: '#e2e8f0' }}>{formatBusinessDuration(transitSinceFirstScanMs)}</b>
+                                    </div>
                                   </div>
                                 </>
                               )}
