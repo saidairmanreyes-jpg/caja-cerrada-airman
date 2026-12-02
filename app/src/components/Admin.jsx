@@ -37,7 +37,7 @@ const PERMISSION_GROUPS = [
   {
     id: 'external_processes',
     label: 'PROCESOS EXTERNOS',
-    description: 'CONTROL DE MAQUILA EXTERNA (ARREGLOS, SERIGRAFÍA Y BORDADO)',
+    description: 'CONTROL DE MAQUILA EXTERNA Y LOGÍSTICA (ARREGLOS, SERIGRAFÍA, BORDADO Y RECOLECCIÓN)',
     color: '#8b5cf6',
     items: [
       { key: 'external_processes_capture', label: '1. FORMULARIO DE CAPTURA Y REGISTRO DE PEDIDOS' },
@@ -47,8 +47,9 @@ const PERMISSION_GROUPS = [
       { key: 'external_processes_arreglos', label: '5. CAPTURA Y PROCESAMIENTO DE ARREGLOS' },
       { key: 'external_processes_serigrafia', label: '6. CAPTURA Y PROCESAMIENTO DE SERIGRAFÍA' },
       { key: 'external_processes_bordado', label: '7. CAPTURA Y PROCESAMIENTO DE BORDADO' },
-      { key: 'external_processes_authorize', label: '8. 🔐 AUTORIZAR ASIGNACIÓN DE PROVEEDOR (DESIGNADOR)' },
-      { key: 'external_processes_manual_quote', label: '9. INGRESAR / AUTORIZAR COTIZACIÓN MANUAL' },
+      { key: 'external_processes_recoleccion', label: '8. 🚚 CAPTURA Y PROCESAMIENTO DE RECOLECCIÓN (COMPRAS / LOGÍSTICA)' },
+      { key: 'external_processes_authorize', label: '9. 🔐 AUTORIZAR ASIGNACIÓN DE PROVEEDOR (DESIGNADOR)' },
+      { key: 'external_processes_manual_quote', label: '10. INGRESAR / AUTORIZAR COTIZACIÓN MANUAL' },
     ]
   },
   {
@@ -158,6 +159,7 @@ const DEFAULT_WORKER_PERMISSIONS = {
   external_processes_arreglos: false,
   external_processes_serigrafia: false,
   external_processes_bordado: false,
+  external_processes_recoleccion: false,
   external_processes_authorize: false,
   external_processes_manual_quote: false,
   maquila: false,
@@ -193,6 +195,7 @@ const ROLE_DEFAULT_PERMISSIONS = {
     external_processes_arreglos: true,
     external_processes_serigrafia: false,
     external_processes_bordado: false,
+    external_processes_recoleccion: false,
     external_processes_authorize: false,
     external_processes_manual_quote: false,
     kanban: true,

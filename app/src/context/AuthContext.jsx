@@ -24,6 +24,7 @@ const DEFAULT_PERMISSIONS = {
   external_processes_arreglos: true,
   external_processes_serigrafia: false,
   external_processes_bordado: false,
+  external_processes_recoleccion: false,
   external_processes_authorize: false,
   external_processes_manual_quote: false,
   maquila: false,
@@ -97,7 +98,7 @@ export function AuthProvider({ children }) {
                 external_processes: true, external_processes_capture: true, external_processes_monitor: true,
                 external_processes_costs: true, external_processes_reports: true,
                 external_processes_arreglos: true, external_processes_serigrafia: true,
-                external_processes_bordado: true, external_processes_authorize: true,
+                external_processes_bordado: true, external_processes_recoleccion: true, external_processes_authorize: true,
                 external_processes_manual_quote: true,
                 kanban: true, kanban_view: true, kanban_edit: true, kanban_authorize_planning: true
               },

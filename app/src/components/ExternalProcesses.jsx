@@ -6,13 +6,72 @@ import { useAuth } from '../context/AuthContext'
 import { printLabel, connectPrinter, printLabelMultiBox } from '../utils/printer'
 import { QRCodeSVG } from 'qrcode.react'
 import * as XLSX from 'xlsx'
-import { Search, Printer, Download, Plus, Trash2, Lock, X, FileText, QrCode, LayoutDashboard, DollarSign, AlertTriangle, Bell, CheckCircle, Clock, Package } from 'lucide-react'
+import { Search, Printer, Download, Plus, Trash2, Lock, X, FileText, QrCode, LayoutDashboard, DollarSign, AlertTriangle, Bell, CheckCircle, Clock, Package, Truck, Send } from 'lucide-react'
+
+const STRICT_QR_REGEX = /^EXT-(ARR|SER|BOR|REC)-([A-Z0-9]+(?:-[A-Z0-9]+)*)-(\d{3,})$/
+const ONE_DAY_MS = 24 * 60 * 60 * 1000
+const TWO_DAYS_MS = 48 * 60 * 60 * 1000
+
+const SECTION_LABELS = {
+  ARREGLOS: 'ARREGLOS',
+  SERIGRAFIA: 'SERIGRAFÍA',
+  BORDADO: 'BORDADO',
+  RECOLECCION: 'RECOLECCIÓN',
+}
+
+const formatDateDDMMYYYY = (dateInput) => {
+  const d = dateInput ? new Date(dateInput) : new Date()
+  if (isNaN(d.getTime())) return ''
+  return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`
+}
+
+const formatDuration = (ms) => {
+  if (typeof ms !== 'number' || isNaN(ms) || ms < 0) return '—'
+  const totalMins = Math.floor(ms / 60000)
+  if (totalMins < 60) return `${Math.max(1, totalMins)}m`
+  const totalHours = Math.floor(totalMins / 60)
+  const mins = totalMins % 60
+  if (totalHours < 24) return mins > 0 ? `${totalHours}h ${mins}m` : `${totalHours}h`
+  const days = Math.floor(totalHours / 24)
+  const remHours = totalHours % 24
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`
+}
+
+// Umbrales definidos: <= 1 día a tiempo, entre 1 y 2 días en seguimiento, >= 2 días en rojo
+const getReactionSla = (ms) => {
+  if (typeof ms !== 'number' || isNaN(ms) || ms < 0) {
+    return { level: 'ontime', label: 'A TIEMPO', color: '#22c55e', bg: 'rgba(34,197,94,0.14)', border: 'rgba(34,197,94,0.35)' }
+  }
+  if (ms >= TWO_DAYS_MS) {
+    return { level: 'overdue', label: 'REZAGADO (+2 DÍAS)', color: '#ef4444', bg: 'rgba(239,68,68,0.18)', border: 'rgba(239,68,68,0.5)' }
+  }
+  if (ms >= ONE_DAY_MS) {
+    return { level: 'warning', label: '+1 DÍA', color: '#f59e0b', bg: 'rgba(245,158,11,0.15)', border: 'rgba(245,158,11,0.4)' }
+  }
+  return { level: 'ontime', label: 'A TIEMPO', color: '#22c55e', bg: 'rgba(34,197,94,0.14)', border: 'rgba(34,197,94,0.35)' }
+}
+
+const parseRecoleccionMeta = (record) => {
+  if (!record?.procesos_detalle) return null
+  try {
+    const parsed = typeof record.procesos_detalle === 'string' ? JSON.parse(record.procesos_detalle) : record.procesos_detalle
+    if (parsed && !Array.isArray(parsed) && typeof parsed === 'object') return parsed
+  } catch (e) {}
+  return null
+}
 
 export default function ExternalProcesses() {
   const { user, profile, isAdmin, hasPermission, activeWarehouse } = useAuth()
-  const [activeSection, setActiveSection] = useState('ARREGLOS') // 'ARREGLOS' | 'SERIGRAFIA' | 'BORDADO'
+  const [activeSection, setActiveSection] = useState('ARREGLOS') // 'ARREGLOS' | 'SERIGRAFIA' | 'BORDADO' | 'RECOLECCION'
   const [moduleTab, setModuleTab] = useState('capture') // 'capture' | 'monitor' | 'inbox'
-  
+  const [monitorStageTab, setMonitorStageTab] = useState('capturados') // 'capturados' | 'en_transito' | 'recepcion'
+  const [showCancelledOnly, setShowCancelledOnly] = useState(false)
+  const [nowTick, setNowTick] = useState(Date.now())
+
+  // Scanner refs para mantener foco continuo tras cada lectura
+  const captureScanInputRef = useRef(null)
+  const monitorScanInputRef = useRef(null)
+
   // Granular Permission Checks
   const isMaster = profile?.role === 'master' || isAdmin
   const canCapture = isMaster || profile?.permissions?.external_processes_capture === true
@@ -24,6 +83,7 @@ export default function ExternalProcesses() {
   const canSeeArreglos = isMaster || profile?.permissions?.external_processes_arreglos !== false
   const canSeeSerigrafia = isMaster || profile?.permissions?.external_processes_serigrafia === true
   const canSeeBordado = isMaster || profile?.permissions?.external_processes_bordado === true
+  const canSeeRecoleccion = isMaster || profile?.permissions?.external_processes_recoleccion === true
   const canQuoteManual = isMaster || profile?.permissions?.external_processes_manual_quote === true
   // Authorization permission (Designador / Pablo Rentería role)
   const canAuthorize = isMaster || hasPermission('external_processes_authorize')
@@ -80,9 +140,9 @@ export default function ExternalProcesses() {
     return Array.from(map.values())
   }
 
-  // Normalizador universal de códigos escaneados (corrige mapeo de teclado de pistolas en Windows Español/LATAM: ' -> -)
+  // Normalizador estricto de códigos QR completos (corrige mapeo de teclado ES/LATAM: ' -> - y rechaza entradas incompletas)
   const normalizeScannedCode = (input) => {
-    if (!input) return { raw: '', clean: '', normalizedId: '', pedidoNum: '', variations: [] }
+    if (!input) return { raw: '', clean: '', isValidFullQR: false, sectionCode: '', normalizedId: '', pedidoNum: '' }
 
     const raw = String(input).trim().replace(/[\r\n\t]/g, '')
 
@@ -90,43 +150,32 @@ export default function ExternalProcesses() {
     const clean = raw
       .replace(/['’`´_]/g, '-')
       .replace(/\s+/g, '-')
+      .replace(/-+/g, '-')
       .toUpperCase()
 
-    // 2. Extraer secciones, número de pedido y sufijos (ej: EXT-ARR-26929-501 o EXT'ARR'26929'501)
-    let normalizedId = clean
-    let pedidoNum = ''
-
-    const extMatch = clean.match(/EXT-?(ARR|SER|BOR|MAQ)?-?([A-Z0-9]+)(?:-?(\d+))?/i)
-    if (extMatch) {
-      const sec = extMatch[1] ? extMatch[1].toUpperCase() : ''
-      const ped = extMatch[2]
-      const suf = extMatch[3]
-      pedidoNum = ped
-      if (sec && ped && suf) {
-        normalizedId = `EXT-${sec}-${ped}-${suf}`
-      } else if (sec && ped) {
-        normalizedId = `EXT-${sec}-${ped}`
-      }
-    } else {
-      const numOnly = clean.replace(/[^0-9]/g, '')
-      if (numOnly) {
-        pedidoNum = numOnly
-      }
+    // 2. Validación ESTRICTA del formato QR completo: EXT-(ARR|SER|BOR|REC)-<PEDIDO>-<SUFIJO_3+_DIGITOS>
+    const match = clean.match(STRICT_QR_REGEX)
+    if (!match) {
+      return { raw, clean, isValidFullQR: false, sectionCode: '', normalizedId: '', pedidoNum: '' }
     }
 
-    const variations = Array.from(new Set([
-      raw,
-      raw.toUpperCase(),
-      clean,
-      clean.toUpperCase(),
-      normalizedId,
-      normalizedId.toUpperCase(),
-      pedidoNum,
-      raw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase(),
-      clean.replace(/[^a-zA-Z0-9]/g, '').toUpperCase()
-    ])).filter(Boolean)
+    const sectionCode = match[1].toUpperCase()
+    const pedidoNum = match[2].toUpperCase()
+    const suffix = match[3]
+    const normalizedId = `EXT-${sectionCode}-${pedidoNum}-${suffix}`
 
-    return { raw, clean, normalizedId, pedidoNum, variations }
+    return { raw, clean, isValidFullQR: true, sectionCode, normalizedId, pedidoNum }
+  }
+
+  // Mantener el foco continuo en el lector QR activo
+  const refocusScanner = () => {
+    setTimeout(() => {
+      if (moduleTab === 'monitor' && monitorScanInputRef.current) {
+        monitorScanInputRef.current.focus()
+      } else if (moduleTab === 'capture' && captureScanInputRef.current) {
+        captureScanInputRef.current.focus()
+      }
+    }, 50)
   }
 
   // Form state for order header
@@ -134,6 +183,7 @@ export default function ExternalProcesses() {
     pedido_num: '',
     cliente: '',
     proveedor_nombre: '',
+    numero_cotizacion: '',
     observaciones: '',
   })
 
@@ -195,6 +245,30 @@ export default function ExternalProcesses() {
   // Catalog feedback state
   const [catalogMsg, setCatalogMsg] = useState(null)
 
+  // Modal: Programar Ruta / Alerta de Logística desde ARREGLOS, SERIGRAFÍA o BORDADO
+  const [showLogisticsModal, setShowLogisticsModal] = useState(false)
+  const [logisticsSourceRecord, setLogisticsSourceRecord] = useState(null)
+  const [logisticsRouteType, setLogisticsRouteType] = useState('RECOLECCION') // 'ENTREGA' | 'RECOLECCION'
+  const [logisticsSupplier, setLogisticsSupplier] = useState('')
+  const [logisticsNotes, setLogisticsNotes] = useState('')
+  const [logisticsSaving, setLogisticsSaving] = useState(false)
+  const [logisticsCreatedRoute, setLogisticsCreatedRoute] = useState(null)
+
+  // Actualiza reloj cada 60 s para métricas de tiempo de reacción en vivo
+  useEffect(() => {
+    const interval = setInterval(() => setNowTick(Date.now()), 60000)
+    return () => clearInterval(interval)
+  }, [])
+
+  // Auto-seleccionar sección permitida si el usuario solo opera RECOLECCIÓN / SERIGRAFÍA / BORDADO
+  useEffect(() => {
+    if (activeSection === 'ARREGLOS' && !canSeeArreglos) {
+      if (canSeeRecoleccion) setActiveSection('RECOLECCION')
+      else if (canSeeSerigrafia) setActiveSection('SERIGRAFIA')
+      else if (canSeeBordado) setActiveSection('BORDADO')
+    }
+  }, [activeSection, canSeeArreglos, canSeeRecoleccion, canSeeSerigrafia, canSeeBordado])
+
   // Auto-switch tab if user lacks capture permission
   useEffect(() => {
     if (!canCapture && canMonitor && moduleTab === 'capture') {
@@ -249,14 +323,14 @@ export default function ExternalProcesses() {
     }
   }, [activeSection])
 
-  // Firestore real-time notifications listener
+  // Firestore real-time notifications listener (incluye alertas de logística para RECOLECCIÓN)
   useEffect(() => {
     if (!user) return
-    // Show authorizer notifications if user can authorize, else show operator notifications
-    const targetRole = canAuthorize ? 'authorizer' : 'operator'
+    const targetRoles = [canAuthorize ? 'authorizer' : 'operator']
+    if (canSeeRecoleccion) targetRoles.push('logistics')
     const q = query(
       collection(db, 'external_process_notifications'),
-      where('target_role', '==', targetRole),
+      where('target_role', 'in', targetRoles),
       where('read', '==', false)
     )
     const unsub = onSnapshot(q, (snap) => {
@@ -265,7 +339,7 @@ export default function ExternalProcesses() {
       setNotifications(notifs)
     })
     return () => unsub()
-  }, [user, canAuthorize])
+  }, [user, canAuthorize, canSeeRecoleccion])
 
 
 
@@ -349,6 +423,10 @@ export default function ExternalProcesses() {
 
   // Handle section change with strict permission validation
   const handleSwitchSection = (targetSection) => {
+    if (targetSection === 'ARREGLOS' && !canSeeArreglos) {
+      setFormMessage({ type: 'error', text: '⛔ ACCESO RESTRINGIDO: No tienes permiso para acceder a Arreglos.' })
+      return
+    }
     if (targetSection === 'SERIGRAFIA' && !canSeeSerigrafia) {
       setFormMessage({ type: 'error', text: '⛔ ACCESO RESTRINGIDO: No tienes permiso para acceder a Serigrafía.' })
       return
@@ -357,12 +435,19 @@ export default function ExternalProcesses() {
       setFormMessage({ type: 'error', text: '⛔ ACCESO RESTRINGIDO: No tienes permiso para acceder a Bordado.' })
       return
     }
+    if (targetSection === 'RECOLECCION' && !canSeeRecoleccion) {
+      setFormMessage({ type: 'error', text: '⛔ ACCESO RESTRINGIDO: No tienes permiso para acceder a Recolección (Compras / Logística).' })
+      return
+    }
     setActiveSection(targetSection)
+    setMonitorStageTab('capturados')
+    setShowCancelledOnly(false)
+    setFilterSupplier('ALL')
+    setFilterStatus('ALL')
     setAddedProcesses([])
     setTempProcessName('')
     setTempProcessPiezas('')
     setFormMessage(null)
-
   }
 
   // Add process item to temporary order process list
@@ -470,6 +555,7 @@ export default function ExternalProcesses() {
   const triggerLabelPrint = async (record) => {
     setPrinterMsg(null)
     try {
+      const recMeta = record.section === 'RECOLECCION' ? parseRecoleccionMeta(record) : null
       const res = await printLabel({
         code: record.id,
         isExternalProcess: true,
@@ -478,11 +564,12 @@ export default function ExternalProcesses() {
         quantity: record.total_piezas,
         cliente: record.cliente,
         proceso: record.proceso_nombre,
-        proveedor: record.proveedor_nombre,
+        proveedor: recMeta?.proveedor || record.proveedor_nombre,
+        cotizacion: recMeta?.numero_cotizacion || '',
         description: `${record.section}: ${record.proceso_nombre}`,
         talla: `${record.total_piezas} PZ`,
         location: record.proveedor_nombre,
-        date: new Date(record.created_at).toLocaleDateString('es-MX'),
+        date: formatDateDDMMYYYY(record.created_at),
         warehouse: record.warehouse,
         observaciones: record.observaciones || ''
       })
@@ -512,59 +599,96 @@ export default function ExternalProcesses() {
     }
 
     if (activeSection === 'SERIGRAFIA' && !canSeeSerigrafia) {
-      setFormMessage({ type: 'error', text: '⛔ ACCESO RESTRINGIDO: Los operadores únicamente pueden capturar procesos de Arreglos.' })
+      setFormMessage({ type: 'error', text: '⛔ ACCESO RESTRINGIDO: No tienes permiso para acceder a Serigrafía.' })
       return
     }
     if (activeSection === 'BORDADO' && !canSeeBordado) {
       setFormMessage({ type: 'error', text: '⛔ ACCESO RESTRINGIDO: No tienes permiso para acceder a Bordado.' })
       return
     }
+    if (activeSection === 'RECOLECCION' && !canSeeRecoleccion) {
+      setFormMessage({ type: 'error', text: '⛔ ACCESO RESTRINGIDO: No tienes permiso para operar Recolección (Compras / Logística).' })
+      return
+    }
 
+    const isRecoleccion = activeSection === 'RECOLECCION'
     const isAuthSection = activeSection === 'SERIGRAFIA' || activeSection === 'BORDADO'
 
-    // For auth sections, proveedor is NOT required at capture time
-    if (activeSection === 'ARREGLOS' && (!formData.pedido_num || !formData.cliente || !formData.proveedor_nombre)) {
-      setFormMessage({ type: 'error', text: '⚠️ Complete el número de pedido, cliente y proveedor asignado.' })
-      return
-    }
-    if (isAuthSection && (!formData.pedido_num || !formData.cliente)) {
-      setFormMessage({ type: 'error', text: '⚠️ Complete el número de pedido y el nombre del cliente.' })
-      return
-    }
+    if (isRecoleccion) {
+      if (
+        !formData.pedido_num.trim() ||
+        !formData.cliente.trim() ||
+        !formData.proveedor_nombre.trim() ||
+        !formData.numero_cotizacion.trim() ||
+        !formData.observaciones.trim()
+      ) {
+        setFormMessage({
+          type: 'error',
+          text: '⚠️ Complete todos los campos obligatorios: Número de Pedido, Cliente, Proveedor, # de Cotización y Método de Pago / Observaciones.'
+        })
+        return
+      }
+    } else {
+      // For auth sections, proveedor is NOT required at capture time
+      if (activeSection === 'ARREGLOS' && (!formData.pedido_num || !formData.cliente || !formData.proveedor_nombre)) {
+        setFormMessage({ type: 'error', text: '⚠️ Complete el número de pedido, cliente y proveedor asignado.' })
+        return
+      }
+      if (isAuthSection && (!formData.pedido_num || !formData.cliente)) {
+        setFormMessage({ type: 'error', text: '⚠️ Complete el número de pedido y el nombre del cliente.' })
+        return
+      }
 
-    if (addedProcesses.length === 0) {
-      setFormMessage({ type: 'error', text: '⚠️ Agregue al menos un proceso al pedido antes de guardar.' })
-      return
+      if (addedProcesses.length === 0) {
+        setFormMessage({ type: 'error', text: '⚠️ Agregue al menos un proceso al pedido antes de guardar.' })
+        return
+      }
     }
 
     setFormSubmitting(true)
 
-    const totalPiezasOrder = addedProcesses.reduce((sum, item) => sum + item.total_piezas, 0)
-    const totalCostOrder = addedProcesses.reduce((sum, item) => sum + item.total_cost, 0)
+    const totalPiezasOrder = isRecoleccion ? 0 : addedProcesses.reduce((sum, item) => sum + item.total_piezas, 0)
+    const totalCostOrder = isRecoleccion ? 0 : addedProcesses.reduce((sum, item) => sum + item.total_cost, 0)
     const unitCostAvg = totalPiezasOrder > 0 ? (totalCostOrder / totalPiezasOrder) : 0
 
     // Format process string (e.g. "Estampado (100 PZ), Cuello (50 PZ)")
-    const procesoNombreSummary = addedProcesses.map(p => `${p.proceso_nombre} (${p.total_piezas} PZ)`).join(', ')
+    const procesoNombreSummary = isRecoleccion
+      ? 'RECOLECCIÓN'
+      : addedProcesses.map(p => `${p.proceso_nombre} (${p.total_piezas} PZ)`).join(', ')
 
     // Unique ID generation
-    const prefixMap = { ARREGLOS: 'EXT-ARR', SERIGRAFIA: 'EXT-SER', BORDADO: 'EXT-BOR' }
+    const prefixMap = { ARREGLOS: 'EXT-ARR', SERIGRAFIA: 'EXT-SER', BORDADO: 'EXT-BOR', RECOLECCION: 'EXT-REC' }
     const prefix = prefixMap[activeSection] || 'EXT'
-    const uniqueId = `${prefix}-${formData.pedido_num.trim()}-${Math.floor(100 + Math.random() * 900)}`
+    const cleanPedido = formData.pedido_num.trim().toUpperCase().replace(/\s+/g, '-')
+    const uniqueId = `${prefix}-${cleanPedido}-${Math.floor(100 + Math.random() * 900)}`
 
     // For auth sections: initial status = PENDIENTE_ASIGNACION (supplier assigned later by Designador)
     const initialStatus = isAuthSection ? 'PENDIENTE_ASIGNACION' : 'PENDIENTE'
 
+    const proveedorFinal = isRecoleccion
+      ? `${formData.proveedor_nombre.trim()} / COT: ${formData.numero_cotizacion.trim()}`
+      : (formData.proveedor_nombre || '')
+
+    const detalleFinal = isRecoleccion
+      ? JSON.stringify({
+          tipo_ruta: 'COMPRA',
+          proveedor: formData.proveedor_nombre.trim(),
+          numero_cotizacion: formData.numero_cotizacion.trim(),
+          metodo_pago: formData.observaciones.trim().substring(0, 250)
+        })
+      : JSON.stringify(addedProcesses)
+
     const newRecord = {
       id: uniqueId,
       section: activeSection,
-      pedido_num: formData.pedido_num.trim(),
+      pedido_num: cleanPedido,
       cliente: formData.cliente.trim(),
       total_piezas: totalPiezasOrder,
       proceso_nombre: procesoNombreSummary,
-      proveedor_nombre: formData.proveedor_nombre || '',
+      proveedor_nombre: proveedorFinal,
       unit_cost: unitCostAvg,
       total_cost: totalCostOrder,
-      procesos_detalle: JSON.stringify(addedProcesses),
+      procesos_detalle: detalleFinal,
       observaciones: (formData.observaciones || '').trim().substring(0, 250),
       status: initialStatus,
       warehouse: activeWarehouse || 'MATRIZ',
@@ -628,7 +752,7 @@ export default function ExternalProcesses() {
       setRecords(prev => deduplicateRecords([newRecord, ...prev]))
 
       // Reset form
-      setFormData({ pedido_num: '', cliente: '', proveedor_nombre: '', observaciones: '' })
+      setFormData({ pedido_num: '', cliente: '', proveedor_nombre: '', numero_cotizacion: '', observaciones: '' })
       setAddedProcesses([])
       setTempProcessName('')
       setTempProcessPiezas('')
@@ -641,219 +765,315 @@ export default function ExternalProcesses() {
   }
 
 
-  // Sequential QR Scan Logic con normalización universal y cero duplicidad
+  // Programar Ruta / Alerta de Logística desde ARREGLOS, SERIGRAFÍA o BORDADO
+  const handleOpenLogisticsModal = (record) => {
+    if (!record || record.status === 'CANCELADO') return
+    setLogisticsSourceRecord(record)
+    setLogisticsRouteType(record.status === 'ENTREGADO_PROVEEDOR' ? 'RECOLECCION' : 'ENTREGA')
+    setLogisticsSupplier(record.proveedor_nombre || '')
+    setLogisticsNotes(record.observaciones || '')
+    setLogisticsCreatedRoute(null)
+    setShowLogisticsModal(true)
+  }
+
+  const handleCreateLogisticsRoute = async () => {
+    if (!logisticsSourceRecord) return
+    if (!logisticsSupplier.trim()) {
+      alert('⚠️ Ingrese o confirme el proveedor para programar la ruta de logística.')
+      return
+    }
+
+    setLogisticsSaving(true)
+    const nowIso = new Date().toISOString()
+    const cleanPedido = String(logisticsSourceRecord.pedido_num || '').trim().toUpperCase().replace(/\s+/g, '-')
+    const routeId = `EXT-REC-${cleanPedido}-${Math.floor(100 + Math.random() * 900)}`
+    const routeLabel = logisticsRouteType === 'ENTREGA' ? 'ENTREGA A PROVEEDOR' : 'RECOLECCIÓN CON PROVEEDOR'
+    const originLabel = SECTION_LABELS[logisticsSourceRecord.section] || logisticsSourceRecord.section
+    const createdByName = profile?.name || user?.email || 'OPERADOR'
+
+    const routeRecord = {
+      id: routeId,
+      section: 'RECOLECCION',
+      pedido_num: cleanPedido,
+      cliente: logisticsSourceRecord.cliente,
+      total_piezas: logisticsSourceRecord.total_piezas || 0,
+      proceso_nombre: `${routeLabel} (${originLabel})`,
+      proveedor_nombre: `${logisticsSupplier.trim()} / RUTA ${logisticsRouteType} (${originLabel})`,
+      unit_cost: 0,
+      total_cost: 0,
+      procesos_detalle: JSON.stringify({
+        tipo_ruta: logisticsRouteType,
+        origen_seccion: logisticsSourceRecord.section,
+        origen_record_id: logisticsSourceRecord.id,
+        origen_proceso: logisticsSourceRecord.proceso_nombre,
+        proveedor: logisticsSupplier.trim(),
+        numero_cotizacion: `REF ${originLabel}`,
+        metodo_pago: (logisticsNotes || '').trim().substring(0, 250)
+      }),
+      observaciones: (logisticsNotes || `${routeLabel} DE ${originLabel}: ${logisticsSourceRecord.proceso_nombre}`).trim().substring(0, 250),
+      status: 'PENDIENTE',
+      warehouse: activeWarehouse || logisticsSourceRecord.warehouse || 'MATRIZ',
+      created_by_uid: user?.uid || '',
+      created_by_name: createdByName,
+      created_at: nowIso
+    }
+
+    try {
+      try {
+        await supabase.from('external_processes').insert([routeRecord])
+      } catch (sbErr) {
+        console.warn('Supabase logistics route insert note:', sbErr.message)
+      }
+
+      try {
+        await setDoc(doc(db, 'external_processes', routeRecord.id), routeRecord)
+        await addDoc(collection(db, 'external_processes_history'), {
+          ...routeRecord,
+          action: 'PROGRAMACION_RUTA_LOGISTICA'
+        })
+        await addDoc(collection(db, 'external_process_notifications'), {
+          type: 'ALERTA_LOGISTICA',
+          route_type: logisticsRouteType,
+          origin_section: logisticsSourceRecord.section,
+          origin_record_id: logisticsSourceRecord.id,
+          record_id: routeRecord.id,
+          pedido_num: routeRecord.pedido_num,
+          cliente: routeRecord.cliente,
+          proceso_nombre: routeRecord.proceso_nombre,
+          total_piezas: routeRecord.total_piezas,
+          proveedor_nombre: routeRecord.proveedor_nombre,
+          observaciones: routeRecord.observaciones,
+          section: 'RECOLECCION',
+          created_at: nowIso,
+          read: false,
+          target_role: 'logistics',
+          created_by_uid: user?.uid || '',
+          created_by_name: createdByName,
+          resolved_at: null
+        })
+      } catch (fbErr) {
+        console.warn('Firestore logistics route sync note:', fbErr.message)
+      }
+
+      setLogisticsCreatedRoute(routeRecord)
+    } catch (err) {
+      alert('❌ Error al programar ruta de logística: ' + err.message)
+    } finally {
+      setLogisticsSaving(false)
+    }
+  }
+
+
+  // Sequential QR Scan Logic con validación ESTRICTA de código QR completo y cero duplicidad
   const handleQRScan = async (e, directCode = null) => {
     if (e) e.preventDefault()
     const inputCode = directCode || scanCode
-    if (!inputCode || !inputCode.trim()) return
+    if (!inputCode || !inputCode.trim()) {
+      refocusScanner()
+      return
+    }
 
     if (!canMonitor && !canCapture) {
       setScanFeedback({ type: 'error', text: '⛔ No tienes permisos para escanear y actualizar pedidos.' })
       playBeep('error')
+      refocusScanner()
       return
     }
 
-    const { raw, clean, normalizedId, pedidoNum, variations } = normalizeScannedCode(inputCode)
+    const { raw, isValidFullQR, normalizedId } = normalizeScannedCode(inputCode)
     setScanCode('')
     setScanFeedback(null)
 
-    // 1. Buscar en registros en memoria local utilizando todas las variantes normalizadas
-    let targetRecord = records.find(r => {
-      if (!r) return false
-      const rId = String(r.id || '').toUpperCase()
-      const rPed = String(r.pedido_num || '').toUpperCase()
-      const rIdAlphanum = rId.replace(/[^A-Z0-9]/g, '')
-
-      return variations.some(v => {
-        const vUpper = v.toUpperCase()
-        const vAlphanum = vUpper.replace(/[^A-Z0-9]/g, '')
-        return (
-          rId === vUpper ||
-          rPed === vUpper ||
-          (rIdAlphanum && rIdAlphanum === vAlphanum) ||
-          (pedidoNum && rPed === pedidoNum.toUpperCase())
-        )
+    // VALIDACIÓN ESTRICTA: Prohibido procesar solo con # de pedido o códigos incompletos
+    if (!isValidFullQR) {
+      setScanFeedback({
+        type: 'error',
+        text: `⛔ CÓDIGO QR INCOMPLETO O INVÁLIDO ("${raw}"): Debe escanear o ingresar el código QR completo de la etiqueta (ej. EXT-ARR-30474-302, EXT-SER-..., EXT-BOR-... o EXT-REC-...). No se permite procesar solo con el # de pedido.`
       })
-    })
+      playBeep('error')
+      refocusScanner()
+      return
+    }
 
-    // 2. Si no está en la memoria de la sección actual, consultar Supabase / Firestore con todas las variantes
-    if (!targetRecord) {
-      try {
-        const orConditions = variations
-          .slice(0, 8)
-          .flatMap(v => [`id.ilike.${v}`, `pedido_num.ilike.${v}`])
-          .join(',')
+    try {
+      // 1. Buscar en memoria local EXCLUSIVAMENTE por ID exacto del QR completo
+      let targetRecord = records.find(r => r && String(r.id || '').toUpperCase() === normalizedId)
 
-        const { data: sbMatches } = await supabase
-          .from('external_processes')
-          .select('*')
-          .or(orConditions)
-          .limit(1)
+      // 2. Si no está en la sección actual, consultar Supabase / Firestore EXCLUSIVAMENTE por ID exacto
+      if (!targetRecord) {
+        try {
+          const { data: sbMatches } = await supabase
+            .from('external_processes')
+            .select('*')
+            .eq('id', normalizedId)
+            .limit(1)
 
-        if (sbMatches && sbMatches.length > 0) {
-          targetRecord = sbMatches[0]
-        } else {
-          // Búsqueda en Firebase Firestore
-          for (const v of [normalizedId, clean, raw, pedidoNum]) {
-            if (!v) continue
-            const qId = query(collection(db, 'external_processes'), where('id', '==', v))
+          if (sbMatches && sbMatches.length > 0) {
+            targetRecord = sbMatches[0]
+          } else {
+            const qId = query(collection(db, 'external_processes'), where('id', '==', normalizedId))
             const snapId = await getDocs(qId)
             if (!snapId.empty) {
               targetRecord = { firestoreId: snapId.docs[0].id, ...snapId.docs[0].data() }
-              break
-            }
-            const qPed = query(collection(db, 'external_processes'), where('pedido_num', '==', v))
-            const snapPed = await getDocs(qPed)
-            if (!snapPed.empty) {
-              targetRecord = { firestoreId: snapPed.docs[0].id, ...snapPed.docs[0].data() }
-              break
             }
           }
+        } catch (fetchErr) {
+          console.warn('Cross-section exact QR lookup note:', fetchErr)
         }
-      } catch (fetchErr) {
-        console.warn('Cross-section QR lookup note:', fetchErr)
-      }
-    }
-
-    if (!targetRecord) {
-      setScanFeedback({
-        type: 'error',
-        text: `❌ No se encontró ninguna orden con el código/pedido: "${raw}" (Interpretado: ${normalizedId || clean})`
-      })
-      playBeep('error')
-      return
-    }
-
-    // Auto-switch de pestaña si la orden escaneada pertenece a otra sección (ej: ARREGLOS vs SERIGRAFÍA)
-    if (targetRecord.section && targetRecord.section !== activeSection) {
-      setActiveSection(targetRecord.section)
-    }
-
-    const currentUserName = profile?.name || user?.email || 'USUARIO ALMACÉN'
-    const nowIso = new Date().toISOString()
-
-    if (targetRecord.status === 'CANCELADO') {
-      setScanFeedback({
-        type: 'error',
-        text: `🚫 [CANCELADO] El pedido #${targetRecord.pedido_num} (${targetRecord.cliente}) está CANCELADO: "${targetRecord.motivo_cancelacion || 'Sin motivo especificado'}"`
-      })
-      playBeep('error')
-      return
-    }
-
-    if (targetRecord.status === 'PENDIENTE_ASIGNACION') {
-      setScanFeedback({
-        type: 'info',
-        text: `⏳ [PENDIENTE ASIGNACIÓN] El pedido #${targetRecord.pedido_num} requiere asignación de proveedor/costo por el Designador antes de ser enviado.`
-      })
-      playBeep('error')
-      return
-    }
-
-    if (targetRecord.status === 'PENDIENTE') {
-      // ─── 1ER ESCANEO: SALIDA A PROVEEDOR (ENTREGADO AL PROVEEDOR) ───
-      const updates = {
-        status: 'ENTREGADO_PROVEEDOR',
-        fecha_salida: nowIso,
-        user_salida: currentUserName
       }
 
-      // Actualizar en Supabase
-      try {
-        await supabase.from('external_processes').update(updates).eq('id', targetRecord.id)
-      } catch (e) {}
+      if (!targetRecord) {
+        setScanFeedback({
+          type: 'error',
+          text: `❌ No se encontró ninguna orden registrada con el código QR exacto: "${normalizedId}"`
+        })
+        playBeep('error')
+        return
+      }
 
-      // Dual Sync a Firebase Firestore
-      try {
-        await setDoc(doc(db, 'external_processes', targetRecord.id), updates, { merge: true })
-        await addDoc(collection(db, 'external_processes_history'), {
-          id: targetRecord.id,
-          pedido_num: targetRecord.pedido_num,
-          section: targetRecord.section,
+      // Auto-switch de sección si la etiqueta pertenece a otro submódulo (ARREGLOS / SERIGRAFÍA / BORDADO / RECOLECCIÓN)
+      if (targetRecord.section && targetRecord.section !== activeSection) {
+        setActiveSection(targetRecord.section)
+      }
+
+      const currentUserName = profile?.name || user?.email || 'USUARIO ALMACÉN'
+      const nowIso = new Date().toISOString()
+
+      if (targetRecord.status === 'CANCELADO') {
+        setScanFeedback({
+          type: 'error',
+          text: `🚫 [CANCELADO] El pedido #${targetRecord.pedido_num} (${targetRecord.id}) está CANCELADO: "${targetRecord.motivo_cancelacion || 'Sin motivo especificado'}"`
+        })
+        playBeep('error')
+        return
+      }
+
+      if (targetRecord.status === 'PENDIENTE_ASIGNACION') {
+        setScanFeedback({
+          type: 'info',
+          text: `⏳ [PENDIENTE ASIGNACIÓN] El pedido #${targetRecord.pedido_num} (${targetRecord.id}) requiere asignación de proveedor/costo por el Designador antes de registrar salida.`
+        })
+        playBeep('error')
+        return
+      }
+
+      if (targetRecord.status === 'PENDIENTE') {
+        // ─── 1ER ESCANEO: SALIDA A PROVEEDOR / SALIDA A RECOLECCIÓN ───
+        const updates = {
           status: 'ENTREGADO_PROVEEDOR',
-          user_salida: currentUserName,
           fecha_salida: nowIso,
-          action: '1ER_ESCANEO_SALIDA'
+          user_salida: currentUserName
+        }
+
+        try {
+          await supabase.from('external_processes').update(updates).eq('id', targetRecord.id)
+        } catch (e) {}
+
+        try {
+          await setDoc(doc(db, 'external_processes', targetRecord.id), updates, { merge: true })
+          await addDoc(collection(db, 'external_processes_history'), {
+            id: targetRecord.id,
+            pedido_num: targetRecord.pedido_num,
+            section: targetRecord.section,
+            status: 'ENTREGADO_PROVEEDOR',
+            user_salida: currentUserName,
+            fecha_salida: nowIso,
+            action: '1ER_ESCANEO_SALIDA'
+          })
+        } catch (fbErr) {
+          console.warn('Firebase scan sync note:', fbErr.message)
+        }
+
+        setRecords(prev => {
+          const index = prev.findIndex(r => r.id === targetRecord.id)
+          if (index >= 0) {
+            const next = [...prev]
+            next[index] = { ...next[index], ...updates }
+            return next
+          }
+          if (targetRecord.section === activeSection) {
+            return [{ ...targetRecord, ...updates }, ...prev]
+          }
+          return prev
         })
-      } catch (fbErr) {
-        console.warn('Firebase scan sync note:', fbErr.message)
-      }
 
-      // ACTUALIZACIÓN ESTRICTA IN-SITU (CERO DUPLICADOS EN MONITOR)
-      setRecords(prev => {
-        const index = prev.findIndex(r => r.id === targetRecord.id)
-        if (index >= 0) {
-          const next = [...prev]
-          next[index] = { ...next[index], ...updates }
-          return next
-        }
-        if (targetRecord.section === activeSection) {
-          return [{ ...targetRecord, ...updates }, ...prev]
-        }
-        return prev
-      })
+        // Cambiar automáticamente a la sub-pestaña "En tránsito / Salida (1er Scan)"
+        setShowCancelledOnly(false)
+        setMonitorStageTab('en_transito')
 
-      playBeep('success')
-      
-      setScanFeedback({
-        type: 'success',
-        text: `🚚 [1er Escaneo - SALIDA] Orden #${targetRecord.pedido_num} (${targetRecord.cliente}) cambiada a "ENTREGADO AL PROVEEDOR"`
-      })
-    } else if (targetRecord.status === 'ENTREGADO_PROVEEDOR') {
-      // ─── 2DO ESCANEO: RECEPCIÓN EN ALMACÉN (RECIBIDO EN ALMACÉN) ───
-      const updates = {
-        status: 'RECIBIDO',
-        fecha_recepcion: nowIso,
-        user_recepcion: currentUserName
-      }
+        const reactionMs = targetRecord.created_at ? (new Date(nowIso).getTime() - new Date(targetRecord.created_at).getTime()) : null
+        const reactionStr = reactionMs !== null ? ` · Tiempo de reacción: ${formatDuration(reactionMs)}` : ''
 
-      // Actualizar en Supabase
-      try {
-        await supabase.from('external_processes').update(updates).eq('id', targetRecord.id)
-      } catch (e) {}
-
-      // Dual Sync a Firebase Firestore
-      try {
-        await setDoc(doc(db, 'external_processes', targetRecord.id), updates, { merge: true })
-        await addDoc(collection(db, 'external_processes_history'), {
-          id: targetRecord.id,
-          pedido_num: targetRecord.pedido_num,
-          section: targetRecord.section,
+        playBeep('success')
+        setScanFeedback({
+          type: 'success',
+          text: targetRecord.section === 'RECOLECCION'
+            ? `🚚 [1er Escaneo - SALIDA A RECOLECCIÓN] ${targetRecord.id} · Pedido #${targetRecord.pedido_num} (${targetRecord.cliente}) en ruta por ${currentUserName}${reactionStr}`
+            : `🚚 [1er Escaneo - SALIDA] ${targetRecord.id} · Pedido #${targetRecord.pedido_num} (${targetRecord.cliente}) cambiado a "ENTREGADO AL PROVEEDOR"${reactionStr}`
+        })
+      } else if (targetRecord.status === 'ENTREGADO_PROVEEDOR') {
+        // ─── 2DO ESCANEO: RECEPCIÓN DE MERCANCÍA EN ALMACÉN ───
+        const updates = {
           status: 'RECIBIDO',
-          user_recepcion: currentUserName,
           fecha_recepcion: nowIso,
-          action: '2DO_ESCANEO_RECEPCION'
+          user_recepcion: currentUserName
+        }
+
+        try {
+          await supabase.from('external_processes').update(updates).eq('id', targetRecord.id)
+        } catch (e) {}
+
+        try {
+          await setDoc(doc(db, 'external_processes', targetRecord.id), updates, { merge: true })
+          await addDoc(collection(db, 'external_processes_history'), {
+            id: targetRecord.id,
+            pedido_num: targetRecord.pedido_num,
+            section: targetRecord.section,
+            status: 'RECIBIDO',
+            user_recepcion: currentUserName,
+            fecha_recepcion: nowIso,
+            action: '2DO_ESCANEO_RECEPCION'
+          })
+        } catch (fbErr) {
+          console.warn('Firebase scan sync note:', fbErr.message)
+        }
+
+        setRecords(prev => {
+          const index = prev.findIndex(r => r.id === targetRecord.id)
+          if (index >= 0) {
+            const next = [...prev]
+            next[index] = { ...next[index], ...updates }
+            return next
+          }
+          if (targetRecord.section === activeSection) {
+            return [{ ...targetRecord, ...updates }, ...prev]
+          }
+          return prev
         })
-      } catch (fbErr) {
-        console.warn('Firebase scan sync note:', fbErr.message)
+
+        // Cambiar automáticamente a la sub-pestaña "Recepción (2do Scan - Completados)"
+        setShowCancelledOnly(false)
+        setMonitorStageTab('recepcion')
+
+        const transitMs = targetRecord.fecha_salida ? (new Date(nowIso).getTime() - new Date(targetRecord.fecha_salida).getTime()) : null
+        const transitStr = transitMs !== null ? ` · Tiempo desde salida: ${formatDuration(transitMs)}` : ''
+
+        playBeep('success')
+        setScanFeedback({
+          type: 'success',
+          text: `✅ [2do Escaneo - RECEPCIÓN] ${targetRecord.id} · Pedido #${targetRecord.pedido_num} recibido en almacén por ${currentUserName}${transitStr}`
+        })
+      } else if (targetRecord.status === 'RECIBIDO') {
+        setShowCancelledOnly(false)
+        setMonitorStageTab('recepcion')
+        playBeep('error')
+        setScanFeedback({
+          type: 'info',
+          text: `ℹ️ La orden ${targetRecord.id} (#${targetRecord.pedido_num}) ya completó su recepción en almacén por ${targetRecord.user_recepcion || 'usuario'}.`
+        })
       }
-
-      // ACTUALIZACIÓN ESTRICTA IN-SITU (CERO DUPLICADOS EN MONITOR)
-      setRecords(prev => {
-        const index = prev.findIndex(r => r.id === targetRecord.id)
-        if (index >= 0) {
-          const next = [...prev]
-          next[index] = { ...next[index], ...updates }
-          return next
-        }
-        if (targetRecord.section === activeSection) {
-          return [{ ...targetRecord, ...updates }, ...prev]
-        }
-        return prev
-      })
-
-      playBeep('success')
-
-      setScanFeedback({
-        type: 'success',
-        text: `✅ [2do Escaneo - RECEPCIÓN] Orden #${targetRecord.pedido_num} marcada como "RECIBIDO EN ALMACÉN" por ${currentUserName}`
-      })
-    } else if (targetRecord.status === 'RECIBIDO') {
-      playBeep('error')
-      setScanFeedback({
-        type: 'info',
-        text: `ℹ️ La orden #${targetRecord.pedido_num} ya se encuentra completada y recibida previamente en almacén por ${targetRecord.user_recepcion || 'usuario'}.`
-      })
+    } finally {
+      refocusScanner()
     }
   }
 
@@ -1130,6 +1350,7 @@ export default function ExternalProcesses() {
       await triggerLabelPrint(pendingPrintRecord)
     } else {
       // Multi-box: use printLabelMultiBox
+      const recMeta = pendingPrintRecord.section === 'RECOLECCION' ? parseRecoleccionMeta(pendingPrintRecord) : null
       const printData = {
         code: pendingPrintRecord.id,
         isExternalProcess: true,
@@ -1138,8 +1359,9 @@ export default function ExternalProcesses() {
         quantity: pendingPrintRecord.total_piezas,
         cliente: pendingPrintRecord.cliente,
         proceso: pendingPrintRecord.proceso_nombre,
-        proveedor: pendingPrintRecord.proveedor_nombre,
-        date: new Date(pendingPrintRecord.created_at).toLocaleDateString('es-MX'),
+        proveedor: recMeta?.proveedor || pendingPrintRecord.proveedor_nombre,
+        cotizacion: recMeta?.numero_cotizacion || '',
+        date: formatDateDDMMYYYY(pendingPrintRecord.created_at),
         observaciones: pendingPrintRecord.observaciones || ''
       }
       const res = await printLabelMultiBox(printData, n, (pct) => setBoxPrintProgress(pct))
@@ -1236,14 +1458,16 @@ export default function ExternalProcesses() {
     }
   }
 
-  // Filtered records
+  // Filtered records (base para KPIs, sub-pestañas y exportación de auditoría)
   const filteredRecords = records.filter(r => {
-    const matchesSearch = 
-      String(r.pedido_num).toLowerCase().includes(searchTerm.toLowerCase()) ||
-      String(r.cliente).toLowerCase().includes(searchTerm.toLowerCase()) ||
-      String(r.proveedor_nombre).toLowerCase().includes(searchTerm.toLowerCase()) ||
-      String(r.proceso_nombre).toLowerCase().includes(searchTerm.toLowerCase()) ||
-      String(r.id).toLowerCase().includes(searchTerm.toLowerCase())
+    const q = searchTerm.toLowerCase()
+    const matchesSearch =
+      String(r.pedido_num || '').toLowerCase().includes(q) ||
+      String(r.cliente || '').toLowerCase().includes(q) ||
+      String(r.proveedor_nombre || '').toLowerCase().includes(q) ||
+      String(r.proceso_nombre || '').toLowerCase().includes(q) ||
+      String(r.observaciones || '').toLowerCase().includes(q) ||
+      String(r.id || '').toLowerCase().includes(q)
 
     const matchesSupplier = filterSupplier === 'ALL' || r.proveedor_nombre === filterSupplier
     const matchesStatus = filterStatus === 'ALL' || r.status === filterStatus
@@ -1251,11 +1475,59 @@ export default function ExternalProcesses() {
     return matchesSearch && matchesSupplier && matchesStatus
   })
 
+  // Sub-pestañas de etapa dentro de "2. MONITOR DE SEGUIMIENTO" (aplica a los 4 submódulos)
+  const capturadosRecords = filteredRecords.filter(r => r.status === 'PENDIENTE' || r.status === 'PENDIENTE_ASIGNACION')
+  const enTransitoRecords = filteredRecords.filter(r => r.status === 'ENTREGADO_PROVEEDOR')
+  const recepcionRecords = filteredRecords.filter(r => r.status === 'RECIBIDO')
+  const cancelledRecords = filteredRecords.filter(r => r.status === 'CANCELADO')
+
+  const displayedStageRecords = showCancelledOnly
+    ? cancelledRecords
+    : monitorStageTab === 'capturados'
+      ? capturadosRecords
+      : monitorStageTab === 'en_transito'
+        ? enTransitoRecords
+        : recepcionRecords
+
+  // Contadores de rezago (>= 2 días sin 1er Scan o sin 2do Scan)
+  const overdueNoFirstScanCount = capturadosRecords.filter(r => {
+    if (!r.created_at) return false
+    return (nowTick - new Date(r.created_at).getTime()) >= TWO_DAYS_MS
+  }).length
+
+  const overdueNoSecondScanCount = enTransitoRecords.filter(r => {
+    if (!r.fecha_salida) return false
+    return (nowTick - new Date(r.fecha_salida).getTime()) >= TWO_DAYS_MS
+  }).length
+
   // Summary Metrics (Excluyendo órdenes canceladas para que los KPIs reflejen solo pedidos activos/completados)
   const activeFilteredRecords = filteredRecords.filter(r => r.status !== 'CANCELADO')
   const totalOrdersCount = activeFilteredRecords.length
   const totalPiecesCount = activeFilteredRecords.reduce((acc, curr) => acc + (curr.total_piezas || 0), 0)
   const totalCostSum = activeFilteredRecords.reduce((acc, curr) => acc + (curr.total_cost || 0), 0)
+
+  // Métricas promedio de tiempo de reacción
+  const firstScanDurations = activeFilteredRecords
+    .filter(r => r.created_at && r.fecha_salida)
+    .map(r => new Date(r.fecha_salida).getTime() - new Date(r.created_at).getTime())
+    .filter(ms => ms >= 0)
+  const avgFirstScanMs = firstScanDurations.length > 0
+    ? firstScanDurations.reduce((a, b) => a + b, 0) / firstScanDurations.length
+    : null
+
+  const totalCycleDurations = activeFilteredRecords
+    .filter(r => r.fecha_salida && r.fecha_recepcion)
+    .map(r => new Date(r.fecha_recepcion).getTime() - new Date(r.fecha_salida).getTime())
+    .filter(ms => ms >= 0)
+  const avgSecondScanMs = totalCycleDurations.length > 0
+    ? totalCycleDurations.reduce((a, b) => a + b, 0) / totalCycleDurations.length
+    : null
+
+  // Lista única de proveedores en filtro (incluye catálogo + proveedores presentes en registros de RECOLECCIÓN)
+  const uniqueFilterSuppliers = Array.from(new Set([
+    ...suppliers.map(s => s.name),
+    ...records.map(r => r.proveedor_nombre).filter(Boolean)
+  ])).sort((a, b) => a.localeCompare(b))
 
   // Render Full Restricted Access Banner if user has neither capture nor monitor access
   if (!canCapture && !canMonitor) {
@@ -1308,31 +1580,32 @@ export default function ExternalProcesses() {
             <Printer size={16} /> {printerConnected ? 'IMPRESORA LISTA (4"x2")' : 'CONECTAR IMPRESORA TSC'}
           </button>
 
-          {/* Section Switcher (ARREGLOS | SERIGRAFÍA | BORDADO) */}
-          <div style={{ display: 'flex', gap: '0.5rem', background: 'rgba(255,255,255,0.03)', padding: '0.35rem', borderRadius: '1.25rem', border: '1px solid rgba(255,255,255,0.05)' }}>
+          {/* Section Switcher (ARREGLOS | SERIGRAFÍA | BORDADO | RECOLECCIÓN) */}
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', background: 'rgba(255,255,255,0.03)', padding: '0.35rem', borderRadius: '1.25rem', border: '1px solid rgba(255,255,255,0.05)' }}>
             <button
               onClick={() => handleSwitchSection('ARREGLOS')}
               style={{
-                padding: '0.65rem 1.5rem',
+                padding: '0.65rem 1.35rem',
                 borderRadius: '1rem',
                 background: activeSection === 'ARREGLOS' ? 'linear-gradient(135deg,#ef4444,#b91c1c)' : 'transparent',
                 color: activeSection === 'ARREGLOS' ? 'white' : '#64748B',
-                border: 'none', fontWeight: 1000, fontSize: '0.85rem', textTransform: 'uppercase',
+                border: 'none', fontWeight: 1000, fontSize: '0.82rem', textTransform: 'uppercase',
                 cursor: 'pointer', transition: 'all 0.2s',
                 boxShadow: activeSection === 'ARREGLOS' ? '0 0 20px rgba(239,68,68,0.4)' : 'none',
-                display: 'flex', alignItems: 'center', gap: '0.4rem'
+                display: 'flex', alignItems: 'center', gap: '0.4rem',
+                opacity: canSeeArreglos ? 1 : 0.6
               }}
             >
-              ✂️ ARREGLOS
+              ✂️ ARREGLOS {!canSeeArreglos && <Lock size={12} style={{ marginLeft: '4px' }} />}
             </button>
 
             <button
               onClick={() => handleSwitchSection('SERIGRAFIA')}
               style={{
-                padding: '0.65rem 1.5rem', borderRadius: '1rem',
+                padding: '0.65rem 1.35rem', borderRadius: '1rem',
                 background: activeSection === 'SERIGRAFIA' ? 'linear-gradient(135deg,#3b82f6,#1d4ed8)' : 'transparent',
                 color: activeSection === 'SERIGRAFIA' ? 'white' : '#64748B',
-                border: 'none', fontWeight: 1000, fontSize: '0.85rem', textTransform: 'uppercase',
+                border: 'none', fontWeight: 1000, fontSize: '0.82rem', textTransform: 'uppercase',
                 cursor: 'pointer', transition: 'all 0.2s',
                 boxShadow: activeSection === 'SERIGRAFIA' ? '0 0 20px rgba(59,130,246,0.4)' : 'none',
                 display: 'flex', alignItems: 'center', gap: '0.4rem',
@@ -1345,10 +1618,10 @@ export default function ExternalProcesses() {
             <button
               onClick={() => handleSwitchSection('BORDADO')}
               style={{
-                padding: '0.65rem 1.5rem', borderRadius: '1rem',
+                padding: '0.65rem 1.35rem', borderRadius: '1rem',
                 background: activeSection === 'BORDADO' ? 'linear-gradient(135deg,#8b5cf6,#6d28d9)' : 'transparent',
                 color: activeSection === 'BORDADO' ? 'white' : '#64748B',
-                border: 'none', fontWeight: 1000, fontSize: '0.85rem', textTransform: 'uppercase',
+                border: 'none', fontWeight: 1000, fontSize: '0.82rem', textTransform: 'uppercase',
                 cursor: 'pointer', transition: 'all 0.2s',
                 boxShadow: activeSection === 'BORDADO' ? '0 0 20px rgba(139,92,246,0.4)' : 'none',
                 display: 'flex', alignItems: 'center', gap: '0.4rem',
@@ -1356,6 +1629,22 @@ export default function ExternalProcesses() {
               }}
             >
               🧵 BORDADO {!canSeeBordado && <Lock size={12} style={{ marginLeft: '4px' }} />}
+            </button>
+
+            <button
+              onClick={() => handleSwitchSection('RECOLECCION')}
+              style={{
+                padding: '0.65rem 1.35rem', borderRadius: '1rem',
+                background: activeSection === 'RECOLECCION' ? 'linear-gradient(135deg,#10b981,#047857)' : 'transparent',
+                color: activeSection === 'RECOLECCION' ? 'white' : '#64748B',
+                border: 'none', fontWeight: 1000, fontSize: '0.82rem', textTransform: 'uppercase',
+                cursor: 'pointer', transition: 'all 0.2s',
+                boxShadow: activeSection === 'RECOLECCION' ? '0 0 20px rgba(16,185,129,0.4)' : 'none',
+                display: 'flex', alignItems: 'center', gap: '0.4rem',
+                opacity: canSeeRecoleccion ? 1 : 0.6
+              }}
+            >
+              <Truck size={15} /> RECOLECCIÓN {!canSeeRecoleccion && <Lock size={12} style={{ marginLeft: '4px' }} />}
             </button>
           </div>
         </div>
@@ -1456,10 +1745,16 @@ export default function ExternalProcesses() {
           }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem' }}>
               <h3 style={{ fontSize: '1.1rem', fontWeight: 1000, color: 'white', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <FileText size={18} color="#ef4444" /> FORMULARIO DE REGISTRO - {activeSection}
+                {activeSection === 'RECOLECCION' ? <Truck size={18} color="#10b981" /> : <FileText size={18} color="#ef4444" />}
+                FORMULARIO DE REGISTRO - {SECTION_LABELS[activeSection] || activeSection}
               </h3>
-              <span style={{ fontSize: '0.65rem', background: 'rgba(239,68,68,0.15)', color: '#ef4444', padding: '0.2rem 0.6rem', borderRadius: '0.5rem', fontWeight: 900, textTransform: 'uppercase' }}>
-                CAPTURA
+              <span style={{
+                fontSize: '0.65rem',
+                background: activeSection === 'RECOLECCION' ? 'rgba(16,185,129,0.15)' : 'rgba(239,68,68,0.15)',
+                color: activeSection === 'RECOLECCION' ? '#34d399' : '#ef4444',
+                padding: '0.2rem 0.6rem', borderRadius: '0.5rem', fontWeight: 900, textTransform: 'uppercase'
+              }}>
+                {activeSection === 'RECOLECCION' ? 'COMPRAS / LOGÍSTICA' : 'CAPTURA'}
               </span>
             </div>
 
@@ -1486,7 +1781,7 @@ export default function ExternalProcesses() {
                   </label>
                   <input
                     type="text"
-                    placeholder="Ej: 54109"
+                    placeholder={activeSection === 'RECOLECCION' ? 'Ej: 30474' : 'Ej: 54109'}
                     value={formData.pedido_num}
                     onChange={e => setFormData({ ...formData, pedido_num: e.target.value })}
                     style={{
@@ -1515,162 +1810,256 @@ export default function ExternalProcesses() {
                 </div>
               </div>
 
-              {/* PROVEEDOR — required for ARREGLOS, optional/informational for auth sections */}
-              {activeSection === 'ARREGLOS' ? (
-                <div>
-                  <label style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase', display: 'block', marginBottom: '0.3rem' }}>
-                    PROVEEDOR ASIGNADO *
-                  </label>
-                  <select
-                    value={formData.proveedor_nombre}
-                    onChange={e => setFormData({ ...formData, proveedor_nombre: e.target.value })}
-                    style={{
-                      width: '100%', background: '#0b0e14', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '0.75rem',
-                      padding: '0.65rem 0.875rem', color: 'white', fontWeight: 800, fontSize: '0.85rem', outline: 'none', cursor: 'pointer'
-                    }}
-                    required
-                  >
-                    <option value="">SELECCIONAR PROVEEDOR...</option>
-                    {suppliers.map(s => (
-                      <option key={s.id} value={s.name}>{s.name}</option>
-                    ))}
-                  </select>
-                </div>
-              ) : (
-                <div style={{
-                  padding: '0.75rem 1rem', borderRadius: '0.75rem',
-                  background: 'rgba(245,158,11,0.08)', border: '1px solid rgba(245,158,11,0.3)',
-                  display: 'flex', alignItems: 'center', gap: '0.5rem'
-                }}>
-                  <Bell size={16} color="#f59e0b" style={{ flexShrink: 0 }} />
-                  <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#fbbf24' }}>
-                    🔔 FLUJO DE AUTORIZACIÓN: El proveedor y cotización serán asignados por el Designador tras guardar este pedido. Se enviará notificación automática al Buzón.
-                  </span>
-                </div>
-              )}
+              {activeSection === 'RECOLECCION' ? (
+                <>
+                  {/* Campos separados: Proveedor + # de Cotización del Proveedor */}
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
+                    <div>
+                      <label style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase', display: 'block', marginBottom: '0.3rem' }}>
+                        PROVEEDOR *
+                      </label>
+                      <input
+                        type="text"
+                        list="recoleccion-suppliers-list"
+                        placeholder="Ej: DISTRIBUIDORA TEXTIL SA"
+                        value={formData.proveedor_nombre}
+                        onChange={e => setFormData({ ...formData, proveedor_nombre: e.target.value })}
+                        style={{
+                          width: '100%', background: 'rgba(2,6,23,0.8)', border: '1px solid rgba(16,185,129,0.35)', borderRadius: '0.75rem',
+                          padding: '0.65rem 0.875rem', color: 'white', fontWeight: 800, fontSize: '0.85rem', outline: 'none'
+                        }}
+                        required
+                      />
+                      <datalist id="recoleccion-suppliers-list">
+                        {suppliers.map(s => (
+                          <option key={s.id} value={s.name} />
+                        ))}
+                      </datalist>
+                    </div>
 
-              {/* CAMPO: OBSERVACIONES (Instrucciones completas al proveedor) */}
-              <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.3rem' }}>
-                  <label style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase' }}>
-                    OBSERVACIONES (INSTRUCCIONES AL PROVEEDOR)
-                  </label>
-                  <span style={{ fontSize: '0.65rem', fontWeight: 900, color: (formData.observaciones || '').length >= 240 ? '#f59e0b' : '#64748b' }}>
-                    {(formData.observaciones || '').length}/250 MÁX
-                  </span>
-                </div>
-                <input
-                  type="text"
-                  placeholder="Ej: Bastilla 2cm / Doble costura / Hilo azul..."
-                  maxLength={250}
-                  value={formData.observaciones || ''}
-                  onChange={e => setFormData({ ...formData, observaciones: e.target.value.slice(0, 250) })}
-                  style={{
-                    width: '100%', background: 'rgba(2,6,23,0.8)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '0.75rem',
-                    padding: '0.65rem 0.875rem', color: 'white', fontWeight: 800, fontSize: '0.85rem', outline: 'none'
-                  }}
-                />
-              </div>
-
-              {/* Multiple Processes Add Area */}
-              <div style={{ background: 'rgba(0,0,0,0.2)', padding: '1rem', borderRadius: '1rem', border: '1px dashed rgba(255,255,255,0.1)', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                <span style={{ fontSize: '0.7rem', fontWeight: 1000, color: '#3b82f6', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                  ⚙️ AGREGAR PROCESO(S) AL PEDIDO
-                </span>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr auto', gap: '0.75rem' }}>
-                  <div>
-                    <label style={{ fontSize: '0.6rem', fontWeight: 900, color: '#64748b', textTransform: 'uppercase', display: 'block', marginBottom: '0.2rem' }}>
-                      PROCESO A REALIZAR
-                    </label>
-                    <select
-                      value={tempProcessName}
-                      onChange={e => setTempProcessName(e.target.value)}
-                      style={{
-                        width: '100%', background: '#0b0e14', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '0.6rem',
-                        padding: '0.5rem 0.75rem', color: 'white', fontWeight: 800, fontSize: '0.8rem', outline: 'none'
-                      }}
-                    >
-                      <option value="">SELECCIONAR PROCESO...</option>
-                      {processTypes.map(pt => (
-                        <option key={pt.id} value={pt.name}>
-                          {pt.name} {canSeeCosts && pt.unit_cost ? `($${pt.unit_cost}/pz)` : ''}
-                        </option>
-                      ))}
-                    </select>
+                    <div>
+                      <label style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase', display: 'block', marginBottom: '0.3rem' }}>
+                        # DE COTIZACIÓN DEL PROVEEDOR *
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Ej: COT-8841"
+                        value={formData.numero_cotizacion}
+                        onChange={e => setFormData({ ...formData, numero_cotizacion: e.target.value })}
+                        style={{
+                          width: '100%', background: 'rgba(2,6,23,0.8)', border: '1px solid rgba(16,185,129,0.35)', borderRadius: '0.75rem',
+                          padding: '0.65rem 0.875rem', color: 'white', fontWeight: 800, fontSize: '0.85rem', outline: 'none'
+                        }}
+                        required
+                      />
+                    </div>
                   </div>
 
+                  {/* Observaciones / Método de Pago (Obligatorio en RECOLECCIÓN) */}
                   <div>
-                    <label style={{ fontSize: '0.6rem', fontWeight: 900, color: '#64748b', textTransform: 'uppercase', display: 'block', marginBottom: '0.2rem' }}>
-                      PIEZAS
-                    </label>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.3rem' }}>
+                      <label style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#34d399', textTransform: 'uppercase' }}>
+                        OBSERVACIONES / MÉTODO DE PAGO *
+                      </label>
+                      <span style={{ fontSize: '0.65rem', fontWeight: 900, color: (formData.observaciones || '').length >= 240 ? '#f59e0b' : '#64748b' }}>
+                        {(formData.observaciones || '').length}/250 MÁX
+                      </span>
+                    </div>
                     <input
-                      type="number"
-                      placeholder="Ej: 100"
-                      min="1"
-                      value={tempProcessPiezas}
-                      onChange={e => setTempProcessPiezas(e.target.value)}
+                      type="text"
+                      placeholder="Ej: Efectivo - recolectar con encargada de compras / Ya pagado por transferencia..."
+                      maxLength={250}
+                      value={formData.observaciones || ''}
+                      onChange={e => setFormData({ ...formData, observaciones: e.target.value.slice(0, 250) })}
                       style={{
-                        width: '100%', background: 'rgba(2,6,23,0.8)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '0.6rem',
-                        padding: '0.5rem 0.75rem', color: 'white', fontWeight: 800, fontSize: '0.8rem', outline: 'none'
+                        width: '100%', background: 'rgba(2,6,23,0.8)', border: '1px solid rgba(16,185,129,0.35)', borderRadius: '0.75rem',
+                        padding: '0.65rem 0.875rem', color: 'white', fontWeight: 800, fontSize: '0.85rem', outline: 'none'
+                      }}
+                      required
+                    />
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', marginTop: '0.5rem' }}>
+                      {[
+                        'Efectivo - recolectar con encargada de compras',
+                        'Ya pagado / Transferencia',
+                        'Pago contra entrega (Cheque / Efectivo)',
+                        'Crédito proveedor'
+                      ].map(preset => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setFormData(prev => ({ ...prev, observaciones: preset }))}
+                          style={{
+                            padding: '0.25rem 0.6rem', borderRadius: '0.5rem', fontSize: '0.65rem', fontWeight: 800,
+                            background: 'rgba(16,185,129,0.1)', border: '1px solid rgba(16,185,129,0.25)',
+                            color: '#6ee7b7', cursor: 'pointer'
+                          }}
+                        >
+                          + {preset}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  {/* PROVEEDOR — required for ARREGLOS, optional/informational for auth sections */}
+                  {activeSection === 'ARREGLOS' ? (
+                    <div>
+                      <label style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase', display: 'block', marginBottom: '0.3rem' }}>
+                        PROVEEDOR ASIGNADO *
+                      </label>
+                      <select
+                        value={formData.proveedor_nombre}
+                        onChange={e => setFormData({ ...formData, proveedor_nombre: e.target.value })}
+                        style={{
+                          width: '100%', background: '#0b0e14', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '0.75rem',
+                          padding: '0.65rem 0.875rem', color: 'white', fontWeight: 800, fontSize: '0.85rem', outline: 'none', cursor: 'pointer'
+                        }}
+                        required
+                      >
+                        <option value="">SELECCIONAR PROVEEDOR...</option>
+                        {suppliers.map(s => (
+                          <option key={s.id} value={s.name}>{s.name}</option>
+                        ))}
+                      </select>
+                    </div>
+                  ) : (
+                    <div style={{
+                      padding: '0.75rem 1rem', borderRadius: '0.75rem',
+                      background: 'rgba(245,158,11,0.08)', border: '1px solid rgba(245,158,11,0.3)',
+                      display: 'flex', alignItems: 'center', gap: '0.5rem'
+                    }}>
+                      <Bell size={16} color="#f59e0b" style={{ flexShrink: 0 }} />
+                      <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#fbbf24' }}>
+                        🔔 FLUJO DE AUTORIZACIÓN: El proveedor y cotización serán asignados por el Designador tras guardar este pedido. Se enviará notificación automática al Buzón.
+                      </span>
+                    </div>
+                  )}
+
+                  {/* CAMPO: OBSERVACIONES (Instrucciones completas al proveedor) */}
+                  <div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.3rem' }}>
+                      <label style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase' }}>
+                        OBSERVACIONES (INSTRUCCIONES AL PROVEEDOR)
+                      </label>
+                      <span style={{ fontSize: '0.65rem', fontWeight: 900, color: (formData.observaciones || '').length >= 240 ? '#f59e0b' : '#64748b' }}>
+                        {(formData.observaciones || '').length}/250 MÁX
+                      </span>
+                    </div>
+                    <input
+                      type="text"
+                      placeholder="Ej: Bastilla 2cm / Doble costura / Hilo azul..."
+                      maxLength={250}
+                      value={formData.observaciones || ''}
+                      onChange={e => setFormData({ ...formData, observaciones: e.target.value.slice(0, 250) })}
+                      style={{
+                        width: '100%', background: 'rgba(2,6,23,0.8)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '0.75rem',
+                        padding: '0.65rem 0.875rem', color: 'white', fontWeight: 800, fontSize: '0.85rem', outline: 'none'
                       }}
                     />
                   </div>
 
-                  <div style={{ display: 'flex', alignItems: 'flex-end' }}>
-                    <button
-                      type="button"
-                      onClick={handleAddProcessToOrder}
-                      style={{
-                        padding: '0.55rem 1rem', borderRadius: '0.6rem', background: '#3b82f6', color: 'white', border: 'none',
-                        fontWeight: 1000, fontSize: '0.75rem', cursor: 'pointer', textTransform: 'uppercase', whiteSpace: 'nowrap'
-                      }}
-                    >
-                      + AÑADIR
-                    </button>
-                  </div>
-                </div>
-
-                {/* List of attached processes */}
-                {addedProcesses.length > 0 && (
-                  <div style={{ marginTop: '0.5rem', display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
-                    <span style={{ fontSize: '0.65rem', fontWeight: 900, color: '#94a3b8', textTransform: 'uppercase' }}>
-                      PROCESOS AGREGADOS A ESTE PEDIDO ({addedProcesses.length}):
+                  {/* Multiple Processes Add Area */}
+                  <div style={{ background: 'rgba(0,0,0,0.2)', padding: '1rem', borderRadius: '1rem', border: '1px dashed rgba(255,255,255,0.1)', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                    <span style={{ fontSize: '0.7rem', fontWeight: 1000, color: '#3b82f6', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                      ⚙️ AGREGAR PROCESO(S) AL PEDIDO
                     </span>
-                    {addedProcesses.map((p) => (
-                      <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.5rem 0.75rem', background: 'rgba(255,255,255,0.03)', borderRadius: '0.5rem', border: '1px solid rgba(255,255,255,0.06)' }}>
-                        <div>
-                          <span style={{ fontWeight: 900, fontSize: '0.8rem', color: 'white', textTransform: 'uppercase' }}>
-                            {p.proceso_nombre}
-                          </span>
-                          <span style={{ fontSize: '0.75rem', color: '#3b82f6', fontWeight: 900, marginLeft: '0.5rem' }}>
-                            ({p.total_piezas} PZ)
-                          </span>
-                          {canSeeCosts && (
-                            <span style={{ fontSize: '0.75rem', color: '#22c55e', fontWeight: 900, marginLeft: '0.75rem' }}>
-                              ${p.unit_cost.toFixed(2)}/pz = ${p.total_cost.toFixed(2)}
-                            </span>
-                          )}
-                        </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr auto', gap: '0.75rem' }}>
+                      <div>
+                        <label style={{ fontSize: '0.6rem', fontWeight: 900, color: '#64748b', textTransform: 'uppercase', display: 'block', marginBottom: '0.2rem' }}>
+                          PROCESO A REALIZAR
+                        </label>
+                        <select
+                          value={tempProcessName}
+                          onChange={e => setTempProcessName(e.target.value)}
+                          style={{
+                            width: '100%', background: '#0b0e14', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '0.6rem',
+                            padding: '0.5rem 0.75rem', color: 'white', fontWeight: 800, fontSize: '0.8rem', outline: 'none'
+                          }}
+                        >
+                          <option value="">SELECCIONAR PROCESO...</option>
+                          {processTypes.map(pt => (
+                            <option key={pt.id} value={pt.name}>
+                              {pt.name} {canSeeCosts && pt.unit_cost ? `($${pt.unit_cost}/pz)` : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label style={{ fontSize: '0.6rem', fontWeight: 900, color: '#64748b', textTransform: 'uppercase', display: 'block', marginBottom: '0.2rem' }}>
+                          PIEZAS
+                        </label>
+                        <input
+                          type="number"
+                          placeholder="Ej: 100"
+                          min="1"
+                          value={tempProcessPiezas}
+                          onChange={e => setTempProcessPiezas(e.target.value)}
+                          style={{
+                            width: '100%', background: 'rgba(2,6,23,0.8)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '0.6rem',
+                            padding: '0.5rem 0.75rem', color: 'white', fontWeight: 800, fontSize: '0.8rem', outline: 'none'
+                          }}
+                        />
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'flex-end' }}>
                         <button
                           type="button"
-                          onClick={() => handleRemoveProcessFromOrder(p.id)}
-                          style={{ background: 'rgba(239,68,68,0.15)', border: 'none', color: '#f87171', padding: '0.3rem', borderRadius: '0.4rem', cursor: 'pointer' }}
+                          onClick={handleAddProcessToOrder}
+                          style={{
+                            padding: '0.55rem 1rem', borderRadius: '0.6rem', background: '#3b82f6', color: 'white', border: 'none',
+                            fontWeight: 1000, fontSize: '0.75rem', cursor: 'pointer', textTransform: 'uppercase', whiteSpace: 'nowrap'
+                          }}
                         >
-                          <Trash2 size={14} />
+                          + AÑADIR
                         </button>
                       </div>
-                    ))}
-
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '0.4rem', borderTop: '1px solid rgba(255,255,255,0.08)', fontSize: '0.8rem', fontWeight: 1000, color: 'white' }}>
-                      <span>PIEZAS TOTALES: {addedProcesses.reduce((a, b) => a + b.total_piezas, 0)} PZ</span>
-                      {canSeeCosts && (
-                        <span style={{ color: '#22c55e' }}>TOTAL: ${addedProcesses.reduce((a, b) => a + b.total_cost, 0).toLocaleString('es-MX', { minimumFractionDigits: 2 })}</span>
-                      )}
                     </div>
+
+                    {/* List of attached processes */}
+                    {addedProcesses.length > 0 && (
+                      <div style={{ marginTop: '0.5rem', display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                        <span style={{ fontSize: '0.65rem', fontWeight: 900, color: '#94a3b8', textTransform: 'uppercase' }}>
+                          PROCESOS AGREGADOS A ESTE PEDIDO ({addedProcesses.length}):
+                        </span>
+                        {addedProcesses.map((p) => (
+                          <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.5rem 0.75rem', background: 'rgba(255,255,255,0.03)', borderRadius: '0.5rem', border: '1px solid rgba(255,255,255,0.06)' }}>
+                            <div>
+                              <span style={{ fontWeight: 900, fontSize: '0.8rem', color: 'white', textTransform: 'uppercase' }}>
+                                {p.proceso_nombre}
+                              </span>
+                              <span style={{ fontSize: '0.75rem', color: '#3b82f6', fontWeight: 900, marginLeft: '0.5rem' }}>
+                                ({p.total_piezas} PZ)
+                              </span>
+                              {canSeeCosts && (
+                                <span style={{ fontSize: '0.75rem', color: '#22c55e', fontWeight: 900, marginLeft: '0.75rem' }}>
+                                  ${p.unit_cost.toFixed(2)}/pz = ${p.total_cost.toFixed(2)}
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveProcessFromOrder(p.id)}
+                              style={{ background: 'rgba(239,68,68,0.15)', border: 'none', color: '#f87171', padding: '0.3rem', borderRadius: '0.4rem', cursor: 'pointer' }}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        ))}
+
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '0.4rem', borderTop: '1px solid rgba(255,255,255,0.08)', fontSize: '0.8rem', fontWeight: 1000, color: 'white' }}>
+                          <span>PIEZAS TOTALES: {addedProcesses.reduce((a, b) => a + b.total_piezas, 0)} PZ</span>
+                          {canSeeCosts && (
+                            <span style={{ color: '#22c55e' }}>TOTAL: ${addedProcesses.reduce((a, b) => a + b.total_cost, 0).toLocaleString('es-MX', { minimumFractionDigits: 2 })}</span>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
+                </>
+              )}
 
               <button
                 type="submit"
@@ -1680,7 +2069,9 @@ export default function ExternalProcesses() {
                   width: '100%',
                   padding: '0.875rem',
                   borderRadius: '0.875rem',
-                  background: 'linear-gradient(135deg, #ef4444, #dc2626)',
+                  background: activeSection === 'RECOLECCION'
+                    ? 'linear-gradient(135deg, #10b981, #047857)'
+                    : 'linear-gradient(135deg, #ef4444, #dc2626)',
                   border: 'none',
                   color: 'white',
                   fontWeight: 1000,
@@ -1688,14 +2079,16 @@ export default function ExternalProcesses() {
                   textTransform: 'uppercase',
                   letterSpacing: '0.05em',
                   cursor: 'pointer',
-                  boxShadow: '0 4px 15px rgba(239,68,68,0.4)',
+                  boxShadow: activeSection === 'RECOLECCION'
+                    ? '0 4px 15px rgba(16,185,129,0.4)'
+                    : '0 4px 15px rgba(239,68,68,0.4)',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
                   gap: '0.5rem'
                 }}
               >
-                <Printer size={18} /> GENERAR E IMPRIMIR ETIQUETA QR
+                <Printer size={18} /> {activeSection === 'RECOLECCION' ? 'GENERAR E IMPRIMIR ETIQUETA DE RECOLECCIÓN' : 'GENERAR E IMPRIMIR ETIQUETA QR'}
               </button>
             </form>
           </div>
@@ -1740,11 +2133,12 @@ export default function ExternalProcesses() {
               <form onSubmit={handleQRScan} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
                 <div>
                   <label style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase', display: 'block', marginBottom: '0.3rem' }}>
-                    CÓDIGO QR / NÚMERO DE PEDIDO
+                    CÓDIGO QR COMPLETO DE ETIQUETA (OBLIGATORIO)
                   </label>
                   <input
+                    ref={captureScanInputRef}
                     type="text"
-                    placeholder="ESCANEE O INGRESE CÓDIGO AQUÍ..."
+                    placeholder="ESCANEE CÓDIGO QR COMPLETO (Ej: EXT-REC-30474-418)..."
                     value={scanCode}
                     onChange={e => setScanCode(e.target.value.replace(/['’`´]/g, '-'))}
                     autoFocus
@@ -1757,9 +2151,10 @@ export default function ExternalProcesses() {
                 </div>
 
                 <div style={{ background: 'rgba(255,255,255,0.02)', padding: '1rem', borderRadius: '1rem', border: '1px solid rgba(255,255,255,0.05)', fontSize: '0.75rem', color: '#94a3b8' }}>
-                  <p style={{ fontWeight: 900, color: 'white', marginBottom: '0.4rem', textTransform: 'uppercase' }}>📌 FLUJO DE ESCANEO AUTOMÁTICO:</p>
-                  <p style={{ marginBottom: '0.25rem' }}>• <b>1er Escaneo:</b> Cambia estatus a <span style={{ color: '#f59e0b', fontWeight: 900 }}>ENTREGADO AL PROVEEDOR</span> (Registra fecha y hora de salida).</p>
-                  <p>• <b>2do Escaneo:</b> Cambia estatus a <span style={{ color: '#22c55e', fontWeight: 900 }}>RECIBIDO EN ALMACÉN</span> (Registra recepción de maquila y usuario receptor).</p>
+                  <p style={{ fontWeight: 900, color: 'white', marginBottom: '0.4rem', textTransform: 'uppercase' }}>📌 FLUJO DE ESCANEO ESTRICTO (SOLO QR COMPLETO):</p>
+                  <p style={{ marginBottom: '0.25rem' }}>• <b>1er Escaneo:</b> Registra <span style={{ color: '#f59e0b', fontWeight: 900 }}>SALIDA A PROVEEDOR / RECOLECCIÓN</span> (fecha y hora exacta).</p>
+                  <p style={{ marginBottom: '0.25rem' }}>• <b>2do Escaneo:</b> Registra <span style={{ color: '#22c55e', fontWeight: 900 }}>RECEPCIÓN EN ALMACÉN</span> y calcula el tiempo de reacción.</p>
+                  <p style={{ color: '#f87171', fontWeight: 800 }}>• ⚠️ No se acepta solo el # de pedido; debe escanearse el código QR completo de la etiqueta.</p>
                 </div>
               </form>
             </div>
@@ -1790,12 +2185,12 @@ export default function ExternalProcesses() {
                 <span style={{ fontWeight: 1000, fontSize: '0.9rem', color: 'white', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
                   LECTOR DE ESCANEO DE ETIQUETA QR
                 </span>
-                <span style={{ fontSize: '0.65rem', background: 'rgba(59,130,246,0.2)', color: '#60a5fa', padding: '0.15rem 0.5rem', borderRadius: '0.4rem', fontWeight: 900, textTransform: 'uppercase' }}>
-                  SECUENCIAL AUTOMÁTICO
+                <span style={{ fontSize: '0.65rem', background: 'rgba(239,68,68,0.2)', color: '#f87171', padding: '0.15rem 0.5rem', borderRadius: '0.4rem', fontWeight: 900, textTransform: 'uppercase' }}>
+                  SOLO QR COMPLETO
                 </span>
               </div>
               <span style={{ fontSize: '0.7rem', color: '#94a3b8', fontWeight: 800 }}>
-                1er Scan: <b style={{ color: '#f59e0b' }}>Salida</b> | 2do Scan: <b style={{ color: '#22c55e' }}>Recepción</b>
+                1er Scan: <b style={{ color: '#f59e0b' }}>{activeSection === 'RECOLECCION' ? 'Salida a Recolección' : 'Salida'}</b> | 2do Scan: <b style={{ color: '#22c55e' }}>Recepción</b>
               </span>
             </div>
 
@@ -1816,10 +2211,12 @@ export default function ExternalProcesses() {
             <form onSubmit={handleQRScan} style={{ display: 'flex', gap: '0.75rem', alignItems: 'center' }}>
               <div style={{ position: 'relative', flex: 1 }}>
                 <input
+                  ref={monitorScanInputRef}
                   type="text"
-                  placeholder="ESCANEE CON PISTOLA O DIGITE CÓDIGO (Ej: EXT-ARR-54109-123 o 54109)..."
+                  placeholder="ESCANEE CON PISTOLA O DIGITE CÓDIGO QR COMPLETO (Ej: EXT-ARR-30474-302 o EXT-REC-30474-418)..."
                   value={scanCode}
                   onChange={e => setScanCode(e.target.value.replace(/['’`´]/g, '-'))}
+                  autoFocus
                   style={{
                     width: '100%', background: 'rgba(2,6,23,0.9)', border: '2px solid #3b82f6', borderRadius: '0.75rem',
                     padding: '0.75rem 1rem', color: 'white', fontWeight: 1000, fontSize: '0.9rem', outline: 'none',
@@ -1851,21 +2248,61 @@ export default function ExternalProcesses() {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1rem' }}>
             <div style={{ background: 'rgba(15,23,42,0.6)', padding: '1.25rem', borderRadius: '1.25rem', border: '1px solid rgba(255,255,255,0.08)' }}>
               <span style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase' }}>TOTAL ÓRDENES ACTIVAS</span>
-              <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.6rem', marginTop: '0.2rem' }}>
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.6rem', marginTop: '0.2rem', flexWrap: 'wrap' }}>
                 <p style={{ fontSize: '1.75rem', fontWeight: 1000, color: 'white', margin: 0 }}>{totalOrdersCount}</p>
-                <span style={{ fontSize: '0.68rem', color: '#38bdf8', fontWeight: 900 }}>({filteredRecords.length} EN TABLA)</span>
+                <span style={{ fontSize: '0.68rem', color: '#38bdf8', fontWeight: 900 }}>({displayedStageRecords.length} EN SUB-PESTAÑA)</span>
               </div>
+              {(overdueNoFirstScanCount + overdueNoSecondScanCount) > 0 && (
+                <span style={{ display: 'inline-block', marginTop: '0.35rem', fontSize: '0.62rem', fontWeight: 900, color: '#f87171', background: 'rgba(239,68,68,0.15)', border: '1px solid rgba(239,68,68,0.35)', padding: '0.15rem 0.5rem', borderRadius: '0.4rem' }}>
+                  🚨 {overdueNoFirstScanCount + overdueNoSecondScanCount} REZAGADA(S) ≥ 2 DÍAS
+                </span>
+              )}
             </div>
+
+            {activeSection === 'RECOLECCION' ? (
+              <div style={{ background: 'rgba(15,23,42,0.6)', padding: '1.25rem', borderRadius: '1.25rem', border: overdueNoFirstScanCount > 0 ? '1px solid rgba(239,68,68,0.45)' : '1px solid rgba(255,255,255,0.08)' }}>
+                <span style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase' }}>SIN 1ER SCAN (LOGÍSTICA)</span>
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.6rem', marginTop: '0.2rem' }}>
+                  <p style={{ fontSize: '1.75rem', fontWeight: 1000, color: overdueNoFirstScanCount > 0 ? '#ef4444' : '#f59e0b', margin: 0 }}>{capturadosRecords.length}</p>
+                  <span style={{ fontSize: '0.68rem', color: overdueNoFirstScanCount > 0 ? '#f87171' : '#94a3b8', fontWeight: 900 }}>
+                    {overdueNoFirstScanCount > 0 ? `${overdueNoFirstScanCount} EN ROJO (+2D)` : 'A TIEMPO (≤1D)'}
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div style={{ background: 'rgba(15,23,42,0.6)', padding: '1.25rem', borderRadius: '1.25rem', border: '1px solid rgba(255,255,255,0.08)' }}>
+                <span style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase' }}>TOTAL PIEZAS EN PROCESO</span>
+                <p style={{ fontSize: '1.75rem', fontWeight: 1000, color: '#3b82f6', marginTop: '0.2rem', marginBottom: 0 }}>{totalPiecesCount.toLocaleString()}</p>
+              </div>
+            )}
 
             <div style={{ background: 'rgba(15,23,42,0.6)', padding: '1.25rem', borderRadius: '1.25rem', border: '1px solid rgba(255,255,255,0.08)' }}>
-              <span style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase' }}>TOTAL PIEZAS EN PROCESO</span>
-              <p style={{ fontSize: '1.75rem', fontWeight: 1000, color: '#3b82f6', marginTop: '0.2rem' }}>{totalPiecesCount.toLocaleString()}</p>
+              <span style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase' }}>TIEMPO PROM. REACCIÓN</span>
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.6rem', marginTop: '0.2rem', flexWrap: 'wrap' }}>
+                <p style={{ fontSize: '1.5rem', fontWeight: 1000, color: avgFirstScanMs !== null ? getReactionSla(avgFirstScanMs).color : '#64748b', margin: 0 }}>
+                  {avgFirstScanMs !== null ? formatDuration(avgFirstScanMs) : '—'}
+                </p>
+                <span style={{ fontSize: '0.65rem', color: '#94a3b8', fontWeight: 800 }}>1er Scan</span>
+              </div>
+              <span style={{ display: 'block', marginTop: '0.25rem', fontSize: '0.65rem', color: '#64748b', fontWeight: 800 }}>
+                Salida → Recepción: <b style={{ color: avgSecondScanMs !== null ? getReactionSla(avgSecondScanMs).color : '#94a3b8' }}>{avgSecondScanMs !== null ? formatDuration(avgSecondScanMs) : '—'}</b>
+              </span>
             </div>
 
-            {canSeeCosts && (
+            {activeSection === 'RECOLECCION' ? (
+              <div style={{ background: 'rgba(15,23,42,0.6)', padding: '1.25rem', borderRadius: '1.25rem', border: overdueNoSecondScanCount > 0 ? '1px solid rgba(239,68,68,0.45)' : '1px solid rgba(255,255,255,0.08)' }}>
+                <span style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase' }}>EN RUTA (PEND. 2DO SCAN)</span>
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.6rem', marginTop: '0.2rem' }}>
+                  <p style={{ fontSize: '1.75rem', fontWeight: 1000, color: overdueNoSecondScanCount > 0 ? '#ef4444' : '#10b981', margin: 0 }}>{enTransitoRecords.length}</p>
+                  <span style={{ fontSize: '0.68rem', color: overdueNoSecondScanCount > 0 ? '#f87171' : '#34d399', fontWeight: 900 }}>
+                    {overdueNoSecondScanCount > 0 ? `${overdueNoSecondScanCount} EN ROJO (+2D)` : `${recepcionRecords.length} RECIBIDAS`}
+                  </span>
+                </div>
+              </div>
+            ) : canSeeCosts && (
               <div style={{ background: 'rgba(15,23,42,0.6)', padding: '1.25rem', borderRadius: '1.25rem', border: '1px solid rgba(255,255,255,0.08)' }}>
                 <span style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase' }}>MONTO TOTAL FACTURABLE</span>
-                <p style={{ fontSize: '1.75rem', fontWeight: 1000, color: '#22c55e', marginTop: '0.2rem' }}>
+                <p style={{ fontSize: '1.75rem', fontWeight: 1000, color: '#22c55e', marginTop: '0.2rem', marginBottom: 0 }}>
                   ${totalCostSum.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </p>
               </div>
@@ -1884,7 +2321,7 @@ export default function ExternalProcesses() {
                 <Search size={16} color="#64748b" style={{ position: 'absolute', left: '0.875rem', top: '50%', transform: 'translateY(-50%)' }} />
                 <input
                   type="text"
-                  placeholder="BUSCAR POR PEDIDO, CLIENTE, PROCESO..."
+                  placeholder={activeSection === 'RECOLECCION' ? 'BUSCAR PEDIDO, CLIENTE, PROVEEDOR, COTIZACIÓN...' : 'BUSCAR POR PEDIDO, CLIENTE, PROCESO, QR...'}
                   value={searchTerm}
                   onChange={e => setSearchTerm(e.target.value)}
                   style={{
@@ -1900,19 +2337,30 @@ export default function ExternalProcesses() {
                 onChange={e => setFilterSupplier(e.target.value)}
                 style={{
                   background: '#0b0e14', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '0.75rem',
-                  padding: '0.6rem 0.875rem', color: 'white', fontWeight: 800, fontSize: '0.8rem', outline: 'none', cursor: 'pointer'
+                  padding: '0.6rem 0.875rem', color: 'white', fontWeight: 800, fontSize: '0.8rem', outline: 'none', cursor: 'pointer', maxWidth: '260px'
                 }}
               >
                 <option value="ALL">TODOS LOS PROVEEDORES</option>
-                {suppliers.map(s => (
-                  <option key={s.id} value={s.name}>{s.name}</option>
+                {uniqueFilterSuppliers.map(supName => (
+                  <option key={supName} value={supName}>{supName}</option>
                 ))}
               </select>
 
               {/* Status Filter */}
               <select
                 value={filterStatus}
-                onChange={e => setFilterStatus(e.target.value)}
+                onChange={e => {
+                  const val = e.target.value
+                  setFilterStatus(val)
+                  if (val === 'CANCELADO') {
+                    setShowCancelledOnly(true)
+                  } else {
+                    setShowCancelledOnly(false)
+                    if (val === 'PENDIENTE' || val === 'PENDIENTE_ASIGNACION') setMonitorStageTab('capturados')
+                    else if (val === 'ENTREGADO_PROVEEDOR') setMonitorStageTab('en_transito')
+                    else if (val === 'RECIBIDO') setMonitorStageTab('recepcion')
+                  }
+                }}
                 style={{
                   background: '#0b0e14', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '0.75rem',
                   padding: '0.6rem 0.875rem', color: 'white', fontWeight: 800, fontSize: '0.8rem', outline: 'none', cursor: 'pointer'
@@ -1920,11 +2368,27 @@ export default function ExternalProcesses() {
               >
                 <option value="ALL">TODOS LOS ESTATUS ({records.length})</option>
                 <option value="PENDIENTE_ASIGNACION">PENDIENTE DE ASIGNACIÓN</option>
-                <option value="PENDIENTE">PENDIENTE (AUTORIZADO)</option>
-                <option value="ENTREGADO_PROVEEDOR">ENTREGADO AL PROVEEDOR</option>
-                <option value="RECIBIDO">RECIBIDO EN ALMACÉN</option>
+                <option value="PENDIENTE">PENDIENTE (SIN 1ER SCAN)</option>
+                <option value="ENTREGADO_PROVEEDOR">EN TRÁNSITO / SALIDA (1ER SCAN)</option>
+                <option value="RECIBIDO">RECIBIDO EN ALMACÉN (2DO SCAN)</option>
                 <option value="CANCELADO">CANCELADO</option>
               </select>
+
+              {cancelledRecords.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowCancelledOnly(prev => !prev)}
+                  style={{
+                    padding: '0.55rem 0.875rem', borderRadius: '0.75rem', fontSize: '0.72rem', fontWeight: 900,
+                    textTransform: 'uppercase', cursor: 'pointer',
+                    background: showCancelledOnly ? 'rgba(239,68,68,0.25)' : 'rgba(239,68,68,0.08)',
+                    border: `1px solid ${showCancelledOnly ? '#ef4444' : 'rgba(239,68,68,0.3)'}`,
+                    color: '#f87171'
+                  }}
+                >
+                  🚫 CANCELADOS ({cancelledRecords.length})
+                </button>
+              )}
             </div>
 
             {/* Admin Buttons (Gestión de Catálogo & Exportación) */}
@@ -1970,7 +2434,95 @@ export default function ExternalProcesses() {
             </div>
           </div>
 
-          {/* Records Table */}
+          {/* 3 Sub-pestañas de Etapa dentro de 2. MONITOR DE SEGUIMIENTO (Aplica a los 4 submódulos) */}
+          <div style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+            gap: '0.75rem'
+          }}>
+            {[
+              {
+                id: 'capturados',
+                title: '1. CAPTURADOS / POR ENTREGAR',
+                subtitle: 'SIN 1ER SCAN',
+                count: capturadosRecords.length,
+                overdue: overdueNoFirstScanCount,
+                accent: '#38bdf8',
+                bgActive: 'rgba(56,189,248,0.14)',
+                borderActive: 'rgba(56,189,248,0.5)'
+              },
+              {
+                id: 'en_transito',
+                title: '2. EN TRÁNSITO / SALIDA',
+                subtitle: '1ER SCAN · SIN 2DO SCAN',
+                count: enTransitoRecords.length,
+                overdue: overdueNoSecondScanCount,
+                accent: '#f59e0b',
+                bgActive: 'rgba(245,158,11,0.14)',
+                borderActive: 'rgba(245,158,11,0.5)'
+              },
+              {
+                id: 'recepcion',
+                title: '3. RECEPCIÓN (COMPLETADOS)',
+                subtitle: '2DO SCAN COMPLETADO',
+                count: recepcionRecords.length,
+                overdue: 0,
+                accent: '#22c55e',
+                bgActive: 'rgba(34,197,94,0.14)',
+                borderActive: 'rgba(34,197,94,0.5)'
+              }
+            ].map(stage => {
+              const isActive = !showCancelledOnly && monitorStageTab === stage.id
+              return (
+                <button
+                  key={stage.id}
+                  type="button"
+                  onClick={() => {
+                    setShowCancelledOnly(false)
+                    setMonitorStageTab(stage.id)
+                  }}
+                  style={{
+                    padding: '0.9rem 1.15rem',
+                    borderRadius: '1rem',
+                    background: isActive ? stage.bgActive : 'rgba(15,23,42,0.55)',
+                    border: `1.5px solid ${isActive ? stage.borderActive : 'rgba(255,255,255,0.07)'}`,
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '0.75rem',
+                    transition: 'all 0.2s'
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: '0.78rem', fontWeight: 1000, color: isActive ? 'white' : '#94a3b8', textTransform: 'uppercase' }}>
+                      {stage.title}
+                    </div>
+                    <div style={{ fontSize: '0.62rem', fontWeight: 800, color: isActive ? stage.accent : '#64748b', marginTop: '0.15rem', textTransform: 'uppercase' }}>
+                      {stage.subtitle}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '0.25rem', flexShrink: 0 }}>
+                    <span style={{
+                      fontSize: '1.05rem', fontWeight: 1000, color: isActive ? 'white' : '#cbd5e1',
+                      background: isActive ? `${stage.accent}33` : 'rgba(255,255,255,0.06)',
+                      padding: '0.2rem 0.65rem', borderRadius: '999px', minWidth: '34px', textAlign: 'center'
+                    }}>
+                      {stage.count}
+                    </span>
+                    {stage.overdue > 0 && (
+                      <span style={{ fontSize: '0.58rem', fontWeight: 900, color: '#f87171', background: 'rgba(239,68,68,0.2)', border: '1px solid rgba(239,68,68,0.45)', padding: '1px 6px', borderRadius: '999px', whiteSpace: 'nowrap' }}>
+                        🚨 {stage.overdue} (+2D)
+                      </span>
+                    )}
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+
+          {/* Records Table (Columnas limpias y organizadas por etapa) */}
           <div className="glass" style={{
             borderRadius: '1.25rem', overflow: 'hidden', border: '1px solid rgba(255,255,255,0.06)',
             display: 'flex', flexDirection: 'column'
@@ -1980,229 +2532,396 @@ export default function ExternalProcesses() {
               padding: '0.85rem 1.25rem', background: '#0b1120', borderBottom: '1px solid rgba(255,255,255,0.08)',
               display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem'
             }}>
-              <span style={{ fontSize: '0.75rem', fontWeight: 1000, color: 'white', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <span style={{ fontSize: '0.75rem', fontWeight: 1000, color: 'white', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                 <LayoutDashboard size={15} color="#38bdf8" />
-                LISTADO DE PEDIDOS: <b style={{ color: '#38bdf8' }}>{filteredRecords.length} ÓRDENES EN TABLA</b>
-                <span style={{ fontSize: '0.65rem', background: 'rgba(59,130,246,0.15)', color: '#60a5fa', padding: '0.15rem 0.5rem', borderRadius: '0.4rem', fontWeight: 900 }}>
-                  {activeFilteredRecords.length} ACTIVAS
+                {showCancelledOnly
+                  ? `ÓRDENES CANCELADAS (${SECTION_LABELS[activeSection] || activeSection})`
+                  : monitorStageTab === 'capturados'
+                    ? `CAPTURADOS / POR ENTREGAR — SIN 1ER SCAN (${SECTION_LABELS[activeSection] || activeSection})`
+                    : monitorStageTab === 'en_transito'
+                      ? `EN TRÁNSITO / SALIDA — PENDIENTES DE 2DO SCAN (${SECTION_LABELS[activeSection] || activeSection})`
+                      : `RECEPCIÓN COMPLETADA — 2DO SCAN (${SECTION_LABELS[activeSection] || activeSection})`}
+                <span style={{ fontSize: '0.68rem', background: 'rgba(59,130,246,0.18)', color: '#60a5fa', padding: '0.15rem 0.55rem', borderRadius: '0.4rem', fontWeight: 900 }}>
+                  {displayedStageRecords.length} EN VISTA
                 </span>
-                {filteredRecords.filter(r => r.status === 'CANCELADO').length > 0 && (
-                  <span style={{ fontSize: '0.65rem', background: 'rgba(239,68,68,0.15)', color: '#f87171', padding: '0.15rem 0.5rem', borderRadius: '0.4rem', fontWeight: 900 }}>
-                    {filteredRecords.filter(r => r.status === 'CANCELADO').length} CANCELADAS
-                  </span>
-                )}
               </span>
               <span style={{ fontSize: '0.68rem', color: '#94a3b8', fontWeight: 800 }}>
-                {filteredRecords.length === records.length ? `TOTAL DE ${records.length} REGISTROS` : `FILTRADOS ${filteredRecords.length} DE ${records.length} REGISTROS`}
+                SLA: <b style={{ color: '#22c55e' }}>≤1 día a tiempo</b> · <b style={{ color: '#f59e0b' }}>1-2 días</b> · <b style={{ color: '#ef4444' }}>≥2 días rojo</b>
               </span>
             </div>
 
-            <div style={{ overflowX: 'auto', width: '100%', maxHeight: '680px' }}>
-              <div style={{ minWidth: canSeeCosts ? '1420px' : '1300px' }}>
-                <div style={{
-                  display: 'grid',
-                  gridTemplateColumns: canSeeCosts 
-                    ? 'minmax(120px, 1.2fr) minmax(130px, 1.2fr) minmax(75px, 0.6fr) minmax(200px, 2fr) minmax(115px, 1fr) minmax(115px, 1fr) minmax(115px, 1fr) minmax(110px, 1fr) minmax(320px, 2.1fr)' 
-                    : 'minmax(130px, 1.3fr) minmax(140px, 1.3fr) minmax(80px, 0.7fr) minmax(220px, 2.2fr) minmax(125px, 1.1fr) minmax(125px, 1.1fr) minmax(125px, 1.1fr) minmax(320px, 2.2fr)',
-                  gap: '0.75rem',
-                  alignItems: 'center',
-                  padding: '0.85rem 1.25rem', background: '#0b1120', borderBottom: '1px solid rgba(255,255,255,0.08)',
-                  fontSize: '0.68rem', fontWeight: 900, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.04em',
-                  position: 'sticky', top: 0, zIndex: 10
-                }}>
-                  <div style={{ minWidth: 0 }}>PEDIDO / CLIENTE</div>
-                  <div style={{ minWidth: 0 }}>PROVEEDOR</div>
-                  <div style={{ minWidth: 0 }}>PIEZAS</div>
-                  <div style={{ minWidth: 0 }}>PROCESO(S)</div>
-                  <div style={{ minWidth: 0 }}>SALIDA (1er SCAN)</div>
-                  <div style={{ minWidth: 0 }}>RECEPCIÓN (2do SCAN)</div>
-                  <div style={{ minWidth: 0 }}>USUARIO RECEPTOR</div>
-                  {canSeeCosts && <div style={{ minWidth: 0 }}>TOTAL FACTURABLE</div>}
-                  <div style={{ minWidth: 0, textAlign: 'left' }}>ESTATUS / ACCIONES</div>
-                </div>
+            {(() => {
+              const showCostCol = canSeeCosts && activeSection !== 'RECOLECCION'
+              const isRecSection = activeSection === 'RECOLECCION'
+              const stageKey = showCancelledOnly ? 'cancelados' : monitorStageTab
 
-                <div>
-                  {loading ? (
-                    <div style={{ padding: '3rem', textAlign: 'center', color: '#94a3b8' }}>
-                      <div className="spinner" style={{ width: 24, height: 24, border: '2px solid #ef4444', borderTopColor: 'transparent', borderRadius: '50%', margin: '0 auto 1rem' }} />
-                      CARGANDO PEDIDOS DE PROCESOS EXTERNOS...
+              const gridCols = stageKey === 'capturados'
+                ? (showCostCol
+                  ? 'minmax(150px, 1.3fr) minmax(150px, 1.3fr) minmax(220px, 2fr) minmax(165px, 1.3fr) minmax(105px, 0.9fr) minmax(250px, 1.8fr)'
+                  : 'minmax(160px, 1.4fr) minmax(170px, 1.5fr) minmax(240px, 2.2fr) minmax(175px, 1.4fr) minmax(250px, 1.8fr)')
+                : stageKey === 'en_transito'
+                  ? (showCostCol
+                    ? 'minmax(150px, 1.3fr) minmax(140px, 1.2fr) minmax(200px, 1.8fr) minmax(145px, 1.2fr) minmax(165px, 1.3fr) minmax(105px, 0.9fr) minmax(240px, 1.7fr)'
+                    : 'minmax(155px, 1.3fr) minmax(155px, 1.3fr) minmax(220px, 2fr) minmax(150px, 1.2fr) minmax(170px, 1.4fr) minmax(240px, 1.7fr)')
+                  : stageKey === 'recepcion'
+                    ? (showCostCol
+                      ? 'minmax(150px, 1.2fr) minmax(135px, 1.1fr) minmax(190px, 1.6fr) minmax(120px, 1fr) minmax(145px, 1.2fr) minmax(175px, 1.4fr) minmax(105px, 0.9fr) minmax(175px, 1.2fr)'
+                      : 'minmax(155px, 1.3fr) minmax(150px, 1.2fr) minmax(210px, 1.8fr) minmax(125px, 1fr) minmax(155px, 1.3fr) minmax(180px, 1.4fr) minmax(175px, 1.2fr)')
+                    : 'minmax(155px, 1.3fr) minmax(155px, 1.3fr) minmax(210px, 1.8fr) minmax(220px, 2fr) minmax(165px, 1.3fr)'
+
+              return (
+                <div style={{ overflowX: 'auto', width: '100%', maxHeight: '680px' }}>
+                  <div style={{ minWidth: stageKey === 'recepcion' ? '1280px' : '1140px' }}>
+                    <div style={{
+                      display: 'grid',
+                      gridTemplateColumns: gridCols,
+                      gap: '0.75rem',
+                      alignItems: 'center',
+                      padding: '0.85rem 1.25rem', background: '#0b1120', borderBottom: '1px solid rgba(255,255,255,0.08)',
+                      fontSize: '0.68rem', fontWeight: 900, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.04em',
+                      position: 'sticky', top: 0, zIndex: 10
+                    }}>
+                      <div style={{ minWidth: 0 }}>PEDIDO / CLIENTE / QR</div>
+                      <div style={{ minWidth: 0 }}>{isRecSection ? 'PROVEEDOR / # COTIZACIÓN' : 'PROVEEDOR'}</div>
+                      <div style={{ minWidth: 0 }}>{isRecSection ? 'PROCESO / MÉTODO DE PAGO' : 'PROCESO(S) / PIEZAS'}</div>
+                      {stageKey === 'capturados' && <div style={{ minWidth: 0 }}>CAPTURA / ESPERA SIN 1ER SCAN</div>}
+                      {stageKey === 'en_transito' && (
+                        <>
+                          <div style={{ minWidth: 0 }}>SALIDA (1ER SCAN)</div>
+                          <div style={{ minWidth: 0 }}>TIEMPO EN RUTA (SIN 2DO SCAN)</div>
+                        </>
+                      )}
+                      {stageKey === 'recepcion' && (
+                        <>
+                          <div style={{ minWidth: 0 }}>SALIDA (1ER SCAN)</div>
+                          <div style={{ minWidth: 0 }}>RECEPCIÓN (2DO SCAN)</div>
+                          <div style={{ minWidth: 0 }}>TIEMPOS DE REACCIÓN</div>
+                        </>
+                      )}
+                      {stageKey === 'cancelados' && (
+                        <>
+                          <div style={{ minWidth: 0 }}>MOTIVO CANCELACIÓN</div>
+                          <div style={{ minWidth: 0 }}>CANCELADO POR / FECHA</div>
+                        </>
+                      )}
+                      {showCostCol && stageKey !== 'cancelados' && <div style={{ minWidth: 0 }}>TOTAL FACTURABLE</div>}
+                      {stageKey !== 'cancelados' && <div style={{ minWidth: 0, textAlign: 'left' }}>ESTATUS / ACCIONES</div>}
                     </div>
-                  ) : filteredRecords.length === 0 ? (
-                    <div style={{ padding: '3rem', textAlign: 'center', color: '#64748b', fontSize: '0.85rem', fontWeight: 800 }}>
-                      NO SE ENCONTRARON PEDIDOS REGISTRADOS EN ESTA SECCIÓN ({activeSection}).
-                    </div>
-                  ) : (
-                    filteredRecords.map(r => {
-                      const isCancelled = r.status === 'CANCELADO'
-                      const statusColor = isCancelled ? '#ef4444' : r.status === 'RECIBIDO' ? '#22c55e' : r.status === 'ENTREGADO_PROVEEDOR' ? '#f59e0b' : r.status === 'PENDIENTE_ASIGNACION' ? '#a855f7' : '#38bdf8'
-                      const statusText = isCancelled ? 'CANCELADO' : r.status === 'RECIBIDO' ? 'RECIBIDO EN ALMACÉN' : r.status === 'ENTREGADO_PROVEEDOR' ? 'ENTREGADO AL PROVEEDOR' : r.status === 'PENDIENTE_ASIGNACION' ? 'PEND. ASIGNACIÓN' : r.status
 
-                      return (
-                        <div
-                          key={r.id}
-                          style={{
-                            display: 'grid',
-                            gridTemplateColumns: canSeeCosts 
-                              ? 'minmax(120px, 1.2fr) minmax(130px, 1.2fr) minmax(75px, 0.6fr) minmax(200px, 2fr) minmax(115px, 1fr) minmax(115px, 1fr) minmax(115px, 1fr) minmax(110px, 1fr) minmax(320px, 2.1fr)' 
-                              : 'minmax(130px, 1.3fr) minmax(140px, 1.3fr) minmax(80px, 0.7fr) minmax(220px, 2.2fr) minmax(125px, 1.1fr) minmax(125px, 1.1fr) minmax(125px, 1.1fr) minmax(320px, 2.2fr)',
-                            gap: '0.75rem',
-                            padding: '0.85rem 1.25rem', borderBottom: '1px solid rgba(255,255,255,0.04)', alignItems: 'center',
-                            background: isCancelled ? 'rgba(239,68,68,0.03)' : 'rgba(255,255,255,0.01)', transition: 'background 0.15s',
-                            opacity: isCancelled ? 0.75 : 1
-                          }}
-                          onMouseEnter={e => e.currentTarget.style.background = isCancelled ? 'rgba(239,68,68,0.05)' : 'rgba(255,255,255,0.03)'}
-                          onMouseLeave={e => e.currentTarget.style.background = isCancelled ? 'rgba(239,68,68,0.03)' : 'rgba(255,255,255,0.01)'}
-                        >
-                          {/* Pedido / Cliente */}
-                          <div style={{ minWidth: 0 }}>
-                            <span style={{ fontSize: '0.9rem', color: isCancelled ? '#94a3b8' : '#38bdf8', fontWeight: 1000, background: isCancelled ? 'rgba(255,255,255,0.05)' : 'rgba(2,132,199,0.15)', border: isCancelled ? '1px solid rgba(255,255,255,0.1)' : '1px solid rgba(2,132,199,0.3)', padding: '0.2rem 0.55rem', borderRadius: '0.5rem', textDecoration: isCancelled ? 'line-through' : 'none', display: 'inline-block', fontFamily: 'monospace' }}>
-                              #{r.pedido_num}
-                            </span>
-                            <div style={{ fontSize: '0.65rem', color: '#94a3b8', fontWeight: 800, marginTop: '0.25rem', wordBreak: 'break-word', overflowWrap: 'break-word', whiteSpace: 'normal', lineHeight: 1.25 }}>
-                              {r.cliente}
-                            </div>
-                          </div>
-
-                          {/* Proveedor */}
-                          <div style={{ minWidth: 0, fontSize: '0.8rem', color: r.proveedor_nombre ? 'white' : '#64748b', fontWeight: 900, textTransform: 'uppercase', wordBreak: 'break-word', overflowWrap: 'break-word', whiteSpace: 'normal', lineHeight: 1.25 }}>
-                            {r.proveedor_nombre || 'SIN ASIGNAR'}
-                          </div>
-
-                          {/* Piezas */}
-                          <div style={{ minWidth: 0, fontSize: '0.9rem', color: 'white', fontWeight: 1000 }}>
-                            {r.total_piezas} <span style={{ fontSize: '0.65rem', color: '#64748b' }}>PZ</span>
-                          </div>
-
-                          {/* Proceso */}
-                          <div style={{ minWidth: 0, paddingRight: '0.25rem' }}>
-                            <div style={{ fontSize: '0.8rem', color: '#e2e8f0', fontWeight: 900, textTransform: 'uppercase', wordBreak: 'break-word', overflowWrap: 'break-word', whiteSpace: 'normal', lineHeight: 1.35 }}>
-                              {r.proceso_nombre}
-                            </div>
-                            {r.observaciones && (
-                              <div style={{ fontSize: '0.65rem', color: '#38bdf8', fontWeight: 800, marginTop: '4px', fontStyle: 'italic', wordBreak: 'break-word', overflowWrap: 'break-word', whiteSpace: 'normal', lineHeight: 1.25 }}>
-                                Obs: {r.observaciones}
-                              </div>
-                            )}
-                          </div>
-
-                          {/* Fecha Salida (1er Escaneo) */}
-                          <div style={{ minWidth: 0, fontSize: '0.72rem', color: r.fecha_salida ? '#f59e0b' : '#64748b', fontWeight: 900, lineHeight: 1.25 }}>
-                            {r.fecha_salida ? new Date(r.fecha_salida).toLocaleString('es-MX', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—'}
-                          </div>
-
-                          {/* Fecha Recepción (2do Escaneo) */}
-                          <div style={{ minWidth: 0, fontSize: '0.72rem', color: r.fecha_recepcion ? '#22c55e' : '#64748b', fontWeight: 900, lineHeight: 1.25 }}>
-                            {r.fecha_recepcion ? new Date(r.fecha_recepcion).toLocaleString('es-MX', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—'}
-                          </div>
-
-                          {/* Usuario Receptor */}
-                          <div style={{ minWidth: 0, fontSize: '0.72rem', color: '#cbd5e1', fontWeight: 900, textTransform: 'uppercase', wordBreak: 'break-word', overflowWrap: 'break-word', whiteSpace: 'normal', lineHeight: 1.25 }}>
-                            {r.user_recepcion || '—'}
-                          </div>
-
-                          {/* Costo (Solo si tiene permisos) */}
-                          {canSeeCosts && (
-                            <div style={{ minWidth: 0, fontSize: '0.82rem', color: isCancelled ? '#94a3b8' : '#22c55e', fontWeight: 1000, textDecoration: isCancelled ? 'line-through' : 'none' }}>
-                              ${(r.total_cost || 0).toLocaleString('es-MX', { minimumFractionDigits: 2 })}
-                            </div>
-                          )}
-
-                          {/* Estatus & Actions (Botón X y Botón Impresora con espaciado gap: 0.75rem) */}
-                          <div style={{ minWidth: 0, display: 'flex', alignItems: 'center', justifyContent: 'flex-start', gap: '0.75rem', flexWrap: 'nowrap' }}>
-                            <div style={{ minWidth: 0, flexShrink: 1, display: 'flex', flexDirection: 'column' }}>
-                              <span style={{
-                                display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: '0.3rem 0.6rem', borderRadius: '0.5rem',
-                                background: `${statusColor}15`, color: statusColor, border: `1px solid ${statusColor}30`,
-                                fontSize: '0.62rem', fontWeight: 1000, textTransform: 'uppercase', whiteSpace: 'nowrap'
-                              }}>
-                                {statusText}
-                              </span>
-                              {isCancelled && r.motivo_cancelacion && (
-                                <span style={{ fontSize: '0.6rem', color: '#f87171', fontWeight: 800, marginTop: '2px', wordBreak: 'break-word', overflowWrap: 'break-word', lineHeight: 1.2 }} title={`Motivo: ${r.motivo_cancelacion}`}>
-                                  Motivo: {r.motivo_cancelacion}
-                                </span>
-                              )}
-                            </div>
-
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexShrink: 0 }}>
-                              {/* Botón de Cancelación (X) - Requerimiento 1 */}
-                              {!isCancelled && (
-                                <button
-                                  onClick={() => handleOpenCancelModal(r)}
-                                  title="CANCELAR PROCESO"
-                                  style={{
-                                    background: 'rgba(239,68,68,0.15)',
-                                    border: '1px solid rgba(239,68,68,0.3)',
-                                    color: '#ef4444',
-                                    borderRadius: '0.5rem',
-                                    padding: '0.45rem',
-                                    cursor: 'pointer',
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'center',
-                                    transition: 'all 0.2s',
-                                    flexShrink: 0
-                                  }}
-                                  onMouseEnter={e => e.currentTarget.style.background = 'rgba(239,68,68,0.3)'}
-                                  onMouseLeave={e => e.currentTarget.style.background = 'rgba(239,68,68,0.15)'}
-                                >
-                                  <X size={15} />
-                                </button>
-                              )}
-
-                              {/* Botón de Impresión con validación y modal de cajas - Requerimiento 2 */}
-                              <button
-                                onClick={() => handlePrinterClick(r)}
-                                title={(r.status === 'PENDIENTE_ASIGNACION' || !r.proveedor_nombre) ? 'Requiere asignación de proveedor/costo por autorizador para imprimir' : 'IMPRIMIR ETIQUETA QR'}
-                                style={{
-                                  background: (r.status === 'PENDIENTE_ASIGNACION' || !r.proveedor_nombre || isCancelled) ? 'rgba(255,255,255,0.02)' : 'rgba(255,255,255,0.08)',
-                                  border: '1px solid rgba(255,255,255,0.1)',
-                                  color: (r.status === 'PENDIENTE_ASIGNACION' || !r.proveedor_nombre || isCancelled) ? '#475569' : '#e2e8f0',
-                                  borderRadius: '0.5rem',
-                                  padding: '0.45rem',
-                                  cursor: (r.status === 'PENDIENTE_ASIGNACION' || !r.proveedor_nombre || isCancelled) ? 'not-allowed' : 'pointer',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  transition: 'all 0.2s',
-                                  flexShrink: 0
-                                }}
-                                onMouseEnter={e => {
-                                  if (r.status !== 'PENDIENTE_ASIGNACION' && r.proveedor_nombre && !isCancelled) {
-                                    e.currentTarget.style.background = 'rgba(255,255,255,0.18)'
-                                  }
-                                }}
-                                onMouseLeave={e => {
-                                  if (r.status !== 'PENDIENTE_ASIGNACION' && r.proveedor_nombre && !isCancelled) {
-                                    e.currentTarget.style.background = 'rgba(255,255,255,0.08)'
-                                  }
-                                }}
-                              >
-                                <Printer size={15} />
-                              </button>
-                            </div>
-                          </div>
+                    <div>
+                      {loading ? (
+                        <div style={{ padding: '3rem', textAlign: 'center', color: '#94a3b8' }}>
+                          <div className="spinner" style={{ width: 24, height: 24, border: '2px solid #ef4444', borderTopColor: 'transparent', borderRadius: '50%', margin: '0 auto 1rem' }} />
+                          CARGANDO PEDIDOS DE PROCESOS EXTERNOS...
                         </div>
-                      )
-                    })
-                  )}
+                      ) : displayedStageRecords.length === 0 ? (
+                        <div style={{ padding: '3rem', textAlign: 'center', color: '#64748b', fontSize: '0.85rem', fontWeight: 800 }}>
+                          NO HAY REGISTROS EN ESTA SUB-PESTAÑA PARA {SECTION_LABELS[activeSection] || activeSection}.
+                        </div>
+                      ) : (
+                        displayedStageRecords.map(r => {
+                          const isCancelled = r.status === 'CANCELADO'
+                          const statusColor = isCancelled ? '#ef4444' : r.status === 'RECIBIDO' ? '#22c55e' : r.status === 'ENTREGADO_PROVEEDOR' ? '#f59e0b' : r.status === 'PENDIENTE_ASIGNACION' ? '#a855f7' : '#38bdf8'
+                          const statusText = isCancelled
+                            ? 'CANCELADO'
+                            : r.status === 'RECIBIDO'
+                              ? 'RECIBIDO'
+                              : r.status === 'ENTREGADO_PROVEEDOR'
+                                ? (isRecSection ? 'EN RUTA RECOLECCIÓN' : 'EN PROVEEDOR')
+                                : r.status === 'PENDIENTE_ASIGNACION'
+                                  ? 'PEND. ASIGNACIÓN'
+                                  : 'POR ENTREGAR'
+
+                          const createdMs = r.created_at ? new Date(r.created_at).getTime() : null
+                          const salidaMs = r.fecha_salida ? new Date(r.fecha_salida).getTime() : null
+                          const recepcionMs = r.fecha_recepcion ? new Date(r.fecha_recepcion).getTime() : null
+
+                          const waitFirstScanMs = createdMs ? ((salidaMs || nowTick) - createdMs) : null
+                          const transitSecondScanMs = salidaMs ? ((recepcionMs || nowTick) - salidaMs) : null
+                          const totalCycleMs = (createdMs && recepcionMs) ? (recepcionMs - createdMs) : null
+
+                          const firstScanSla = getReactionSla(waitFirstScanMs)
+                          const transitSla = getReactionSla(transitSecondScanMs)
+                          const isRowOverdue =
+                            (stageKey === 'capturados' && firstScanSla.level === 'overdue') ||
+                            (stageKey === 'en_transito' && transitSla.level === 'overdue')
+
+                          const recMeta = isRecSection ? parseRecoleccionMeta(r) : null
+
+                          return (
+                            <div
+                              key={r.id}
+                              style={{
+                                display: 'grid',
+                                gridTemplateColumns: gridCols,
+                                gap: '0.75rem',
+                                padding: '0.85rem 1.25rem',
+                                borderBottom: '1px solid rgba(255,255,255,0.04)',
+                                borderLeft: isRowOverdue ? '3px solid #ef4444' : '3px solid transparent',
+                                alignItems: 'center',
+                                background: isCancelled ? 'rgba(239,68,68,0.03)' : isRowOverdue ? 'rgba(239,68,68,0.06)' : 'rgba(255,255,255,0.01)',
+                                transition: 'background 0.15s',
+                                opacity: isCancelled ? 0.78 : 1
+                              }}
+                              onMouseEnter={e => e.currentTarget.style.background = isCancelled ? 'rgba(239,68,68,0.06)' : isRowOverdue ? 'rgba(239,68,68,0.1)' : 'rgba(255,255,255,0.03)'}
+                              onMouseLeave={e => e.currentTarget.style.background = isCancelled ? 'rgba(239,68,68,0.03)' : isRowOverdue ? 'rgba(239,68,68,0.06)' : 'rgba(255,255,255,0.01)'}
+                            >
+                              {/* Col 1: Pedido / Cliente / QR */}
+                              <div style={{ minWidth: 0 }}>
+                                <span style={{ fontSize: '0.9rem', color: isCancelled ? '#94a3b8' : '#38bdf8', fontWeight: 1000, background: isCancelled ? 'rgba(255,255,255,0.05)' : 'rgba(2,132,199,0.15)', border: isCancelled ? '1px solid rgba(255,255,255,0.1)' : '1px solid rgba(2,132,199,0.3)', padding: '0.18rem 0.5rem', borderRadius: '0.45rem', textDecoration: isCancelled ? 'line-through' : 'none', display: 'inline-block', fontFamily: 'monospace' }}>
+                                  #{r.pedido_num}
+                                </span>
+                                <div style={{ fontSize: '0.68rem', color: '#e2e8f0', fontWeight: 800, marginTop: '0.25rem', wordBreak: 'break-word', lineHeight: 1.25 }}>
+                                  {r.cliente}
+                                </div>
+                                <div style={{ fontSize: '0.6rem', color: '#64748b', fontWeight: 800, marginTop: '0.15rem', fontFamily: 'monospace', wordBreak: 'break-all' }}>
+                                  {r.id}
+                                </div>
+                              </div>
+
+                              {/* Col 2: Proveedor / # Cotización */}
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: '0.78rem', color: r.proveedor_nombre ? 'white' : '#64748b', fontWeight: 900, textTransform: 'uppercase', wordBreak: 'break-word', lineHeight: 1.25 }}>
+                                  {recMeta?.proveedor || r.proveedor_nombre || 'SIN ASIGNAR'}
+                                </div>
+                                {recMeta?.numero_cotizacion && (
+                                  <span style={{ display: 'inline-block', marginTop: '0.25rem', fontSize: '0.62rem', fontWeight: 900, color: '#34d399', background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(16,185,129,0.3)', padding: '0.1rem 0.45rem', borderRadius: '0.35rem', fontFamily: 'monospace' }}>
+                                    COT: {recMeta.numero_cotizacion}
+                                  </span>
+                                )}
+                              </div>
+
+                              {/* Col 3: Proceso / Piezas / Método de Pago */}
+                              <div style={{ minWidth: 0, paddingRight: '0.25rem' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                                  <span style={{ fontSize: '0.78rem', color: '#e2e8f0', fontWeight: 900, textTransform: 'uppercase', wordBreak: 'break-word', lineHeight: 1.3 }}>
+                                    {r.proceso_nombre}
+                                  </span>
+                                  {!isRecSection && (
+                                    <span style={{ fontSize: '0.65rem', color: '#38bdf8', background: 'rgba(56,189,248,0.12)', padding: '0.1rem 0.45rem', borderRadius: '0.35rem', fontWeight: 1000, whiteSpace: 'nowrap' }}>
+                                      {r.total_piezas} PZ
+                                    </span>
+                                  )}
+                                  {recMeta?.origen_seccion && (
+                                    <span style={{ fontSize: '0.6rem', color: '#c084fc', background: 'rgba(139,92,246,0.15)', border: '1px solid rgba(139,92,246,0.35)', padding: '0.1rem 0.45rem', borderRadius: '0.35rem', fontWeight: 900 }}>
+                                      DESDE {SECTION_LABELS[recMeta.origen_seccion] || recMeta.origen_seccion}
+                                    </span>
+                                  )}
+                                </div>
+                                {r.observaciones && (
+                                  <div style={{ fontSize: '0.68rem', color: isRecSection ? '#6ee7b7' : '#38bdf8', fontWeight: 800, marginTop: '4px', wordBreak: 'break-word', lineHeight: 1.25 }}>
+                                    {isRecSection ? 'Pago/Obs: ' : 'Obs: '}{r.observaciones}
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* Stage-specific columns */}
+                              {stageKey === 'capturados' && (
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: '0.66rem', color: '#94a3b8', fontWeight: 800 }}>
+                                    {r.created_at ? new Date(r.created_at).toLocaleString('es-MX', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—'}
+                                  </div>
+                                  <div style={{ marginTop: '0.25rem', display: 'inline-flex', alignItems: 'center', gap: '0.35rem', padding: '0.2rem 0.5rem', borderRadius: '0.45rem', background: firstScanSla.bg, border: `1px solid ${firstScanSla.border}`, color: firstScanSla.color, fontSize: '0.64rem', fontWeight: 1000 }}>
+                                    <Clock size={12} /> {formatDuration(waitFirstScanMs)} · {firstScanSla.label}
+                                  </div>
+                                  <div style={{ fontSize: '0.58rem', color: firstScanSla.level === 'overdue' ? '#f87171' : '#64748b', fontWeight: 800, marginTop: '2px', textTransform: 'uppercase' }}>
+                                    SIN 1ER ESCANEO DE LOGÍSTICA
+                                  </div>
+                                </div>
+                              )}
+
+                              {stageKey === 'en_transito' && (
+                                <>
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ fontSize: '0.72rem', color: '#f59e0b', fontWeight: 900 }}>
+                                      {r.fecha_salida ? new Date(r.fecha_salida).toLocaleString('es-MX', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—'}
+                                    </div>
+                                    <div style={{ fontSize: '0.62rem', color: '#94a3b8', fontWeight: 800, textTransform: 'uppercase', marginTop: '2px' }}>
+                                      {r.user_salida || '—'}
+                                    </div>
+                                    {waitFirstScanMs !== null && (
+                                      <div style={{ fontSize: '0.6rem', color: firstScanSla.color, fontWeight: 800, marginTop: '2px' }}>
+                                        Reacción 1er Scan: {formatDuration(waitFirstScanMs)}
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', padding: '0.22rem 0.55rem', borderRadius: '0.45rem', background: transitSla.bg, border: `1px solid ${transitSla.border}`, color: transitSla.color, fontSize: '0.66rem', fontWeight: 1000 }}>
+                                      <Clock size={12} /> {formatDuration(transitSecondScanMs)} · {transitSla.label}
+                                    </div>
+                                    <div style={{ fontSize: '0.58rem', color: transitSla.level === 'overdue' ? '#f87171' : '#64748b', fontWeight: 800, marginTop: '3px', textTransform: 'uppercase' }}>
+                                      PENDIENTE DE 2DO SCAN
+                                    </div>
+                                  </div>
+                                </>
+                              )}
+
+                              {stageKey === 'recepcion' && (
+                                <>
+                                  <div style={{ minWidth: 0, fontSize: '0.72rem', color: '#f59e0b', fontWeight: 900 }}>
+                                    {r.fecha_salida ? new Date(r.fecha_salida).toLocaleString('es-MX', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—'}
+                                  </div>
+
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ fontSize: '0.72rem', color: '#22c55e', fontWeight: 900 }}>
+                                      {r.fecha_recepcion ? new Date(r.fecha_recepcion).toLocaleString('es-MX', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—'}
+                                    </div>
+                                    <div style={{ fontSize: '0.62rem', color: '#cbd5e1', fontWeight: 800, textTransform: 'uppercase', marginTop: '2px' }}>
+                                      {r.user_recepcion || '—'}
+                                    </div>
+                                  </div>
+
+                                  <div style={{ minWidth: 0, fontSize: '0.64rem', fontWeight: 900, lineHeight: 1.4 }}>
+                                    <div style={{ color: firstScanSla.color }}>1er Scan: {formatDuration(waitFirstScanMs)}</div>
+                                    <div style={{ color: transitSla.color }}>En Ruta: {formatDuration(transitSecondScanMs)}</div>
+                                    <div style={{ color: '#e2e8f0' }}>Total: {formatDuration(totalCycleMs)}</div>
+                                  </div>
+                                </>
+                              )}
+
+                              {stageKey === 'cancelados' && (
+                                <>
+                                  <div style={{ minWidth: 0, fontSize: '0.72rem', color: '#f87171', fontWeight: 800, wordBreak: 'break-word' }}>
+                                    {r.motivo_cancelacion || 'Sin motivo especificado'}
+                                  </div>
+                                  <div style={{ minWidth: 0, fontSize: '0.68rem', color: '#94a3b8', fontWeight: 800 }}>
+                                    <div style={{ textTransform: 'uppercase', color: '#e2e8f0' }}>{r.cancelled_by || '—'}</div>
+                                    <div>{r.cancelled_at ? new Date(r.cancelled_at).toLocaleString('es-MX') : '—'}</div>
+                                  </div>
+                                </>
+                              )}
+
+                              {/* Costo (Solo si tiene permisos y no es RECOLECCIÓN) */}
+                              {showCostCol && stageKey !== 'cancelados' && (
+                                <div style={{ minWidth: 0, fontSize: '0.82rem', color: isCancelled ? '#94a3b8' : '#22c55e', fontWeight: 1000, textDecoration: isCancelled ? 'line-through' : 'none' }}>
+                                  ${(r.total_cost || 0).toLocaleString('es-MX', { minimumFractionDigits: 2 })}
+                                </div>
+                              )}
+
+                              {/* Estatus & Actions */}
+                              {stageKey !== 'cancelados' && (
+                                <div style={{ minWidth: 0, display: 'flex', alignItems: 'center', justifyContent: 'flex-start', gap: '0.5rem', flexWrap: 'wrap' }}>
+                                  <span style={{
+                                    display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: '0.28rem 0.55rem', borderRadius: '0.5rem',
+                                    background: `${statusColor}15`, color: statusColor, border: `1px solid ${statusColor}30`,
+                                    fontSize: '0.6rem', fontWeight: 1000, textTransform: 'uppercase', whiteSpace: 'nowrap'
+                                  }}>
+                                    {statusText}
+                                  </span>
+
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexShrink: 0 }}>
+                                    {/* Botón Programar Ruta / Alerta a Logística desde ARREGLOS, SERIGRAFÍA y BORDADO */}
+                                    {!isRecSection && !isCancelled && r.status !== 'RECIBIDO' && (
+                                      <button
+                                        onClick={() => handleOpenLogisticsModal(r)}
+                                        title="PROGRAMAR RUTA / ALERTA A LOGÍSTICA (ENTREGA O RECOLECCIÓN)"
+                                        style={{
+                                          background: 'rgba(16,185,129,0.16)',
+                                          border: '1px solid rgba(16,185,129,0.4)',
+                                          color: '#34d399',
+                                          borderRadius: '0.5rem',
+                                          padding: '0.42rem 0.55rem',
+                                          cursor: 'pointer',
+                                          display: 'flex',
+                                          alignItems: 'center',
+                                          gap: '0.3rem',
+                                          fontSize: '0.62rem',
+                                          fontWeight: 1000,
+                                          textTransform: 'uppercase',
+                                          transition: 'all 0.2s',
+                                          flexShrink: 0
+                                        }}
+                                        onMouseEnter={e => e.currentTarget.style.background = 'rgba(16,185,129,0.32)'}
+                                        onMouseLeave={e => e.currentTarget.style.background = 'rgba(16,185,129,0.16)'}
+                                      >
+                                        <Truck size={14} /> RUTA
+                                      </button>
+                                    )}
+
+                                    {/* Botón de Cancelación (X) */}
+                                    {!isCancelled && r.status !== 'RECIBIDO' && (
+                                      <button
+                                        onClick={() => handleOpenCancelModal(r)}
+                                        title="CANCELAR PROCESO"
+                                        style={{
+                                          background: 'rgba(239,68,68,0.15)',
+                                          border: '1px solid rgba(239,68,68,0.3)',
+                                          color: '#ef4444',
+                                          borderRadius: '0.5rem',
+                                          padding: '0.45rem',
+                                          cursor: 'pointer',
+                                          display: 'flex',
+                                          alignItems: 'center',
+                                          justifyContent: 'center',
+                                          transition: 'all 0.2s',
+                                          flexShrink: 0
+                                        }}
+                                        onMouseEnter={e => e.currentTarget.style.background = 'rgba(239,68,68,0.3)'}
+                                        onMouseLeave={e => e.currentTarget.style.background = 'rgba(239,68,68,0.15)'}
+                                      >
+                                        <X size={15} />
+                                      </button>
+                                    )}
+
+                                    {/* Botón de Impresión */}
+                                    <button
+                                      onClick={() => handlePrinterClick(r)}
+                                      title={(r.status === 'PENDIENTE_ASIGNACION' || !r.proveedor_nombre) ? 'Requiere asignación de proveedor/costo por autorizador para imprimir' : 'IMPRIMIR ETIQUETA QR'}
+                                      style={{
+                                        background: (r.status === 'PENDIENTE_ASIGNACION' || !r.proveedor_nombre || isCancelled) ? 'rgba(255,255,255,0.02)' : 'rgba(255,255,255,0.08)',
+                                        border: '1px solid rgba(255,255,255,0.1)',
+                                        color: (r.status === 'PENDIENTE_ASIGNACION' || !r.proveedor_nombre || isCancelled) ? '#475569' : '#e2e8f0',
+                                        borderRadius: '0.5rem',
+                                        padding: '0.45rem',
+                                        cursor: (r.status === 'PENDIENTE_ASIGNACION' || !r.proveedor_nombre || isCancelled) ? 'not-allowed' : 'pointer',
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'center',
+                                        transition: 'all 0.2s',
+                                        flexShrink: 0
+                                      }}
+                                      onMouseEnter={e => {
+                                        if (r.status !== 'PENDIENTE_ASIGNACION' && r.proveedor_nombre && !isCancelled) {
+                                          e.currentTarget.style.background = 'rgba(255,255,255,0.18)'
+                                        }
+                                      }}
+                                      onMouseLeave={e => {
+                                        if (r.status !== 'PENDIENTE_ASIGNACION' && r.proveedor_nombre && !isCancelled) {
+                                          e.currentTarget.style.background = 'rgba(255,255,255,0.08)'
+                                        }
+                                      }}
+                                    >
+                                      <Printer size={15} />
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })
+                      )}
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </div>
+              )
+            })()}
 
             {/* Table Bottom Footer Summary */}
-            {filteredRecords.length > 0 && (
+            {displayedStageRecords.length > 0 && (
               <div style={{
                 padding: '0.85rem 1.25rem', background: '#0b1120', borderTop: '2px solid rgba(14,165,233,0.4)',
                 display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem',
                 fontSize: '0.72rem', fontWeight: 900, color: '#94a3b8', position: 'sticky', bottom: 0, zIndex: 10
               }}>
                 <div>
-                  MOSTRANDO <b style={{ color: 'white' }}>{filteredRecords.length} DE {records.length} ÓRDENES</b> EN SECCIÓN <b style={{ color: '#38bdf8' }}>{activeSection}</b>
+                  MOSTRANDO <b style={{ color: 'white' }}>{displayedStageRecords.length} EN SUB-PESTAÑA</b> (DE {records.length} TOTALES EN <b style={{ color: '#38bdf8' }}>{SECTION_LABELS[activeSection] || activeSection}</b>)
                 </div>
                 <div style={{ display: 'flex', gap: '1.5rem', alignItems: 'center' }}>
-                  <span>TOTAL PIEZAS: <b style={{ color: '#38bdf8' }}>{totalPiecesCount.toLocaleString()} PZ</b></span>
-                  {canSeeCosts && (
+                  {activeSection !== 'RECOLECCION' && (
+                    <span>TOTAL PIEZAS ACTIVAS: <b style={{ color: '#38bdf8' }}>{totalPiecesCount.toLocaleString()} PZ</b></span>
+                  )}
+                  {canSeeCosts && activeSection !== 'RECOLECCION' && (
                     <span>TOTAL FACTURABLE: <b style={{ color: '#4ade80' }}>${totalCostSum.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b></span>
                   )}
                 </div>
@@ -2226,16 +2945,20 @@ export default function ExternalProcesses() {
                 </span>
               )}
             </h3>
-            <div style={{ display: 'flex', gap: '0.5rem' }}>
-              {['ALL', 'ASIGNACION_PENDIENTE', 'LISTO_PARA_IMPRIMIR'].map(f => (
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              {['ALL', 'ASIGNACION_PENDIENTE', 'LISTO_PARA_IMPRIMIR', 'ALERTA_LOGISTICA'].map(f => (
                 <button key={f} onClick={() => setInboxFilter(f)}
                   style={{
                     padding: '0.4rem 0.875rem', borderRadius: '0.75rem', border: 'none',
-                    background: inboxFilter === f ? 'rgba(245,158,11,0.15)' : 'rgba(255,255,255,0.05)',
-                    color: inboxFilter === f ? '#fbbf24' : '#64748b',
+                    background: inboxFilter === f
+                      ? (f === 'ALERTA_LOGISTICA' ? 'rgba(16,185,129,0.2)' : 'rgba(245,158,11,0.15)')
+                      : 'rgba(255,255,255,0.05)',
+                    color: inboxFilter === f
+                      ? (f === 'ALERTA_LOGISTICA' ? '#34d399' : '#fbbf24')
+                      : '#64748b',
                     fontWeight: 900, fontSize: '0.65rem', textTransform: 'uppercase', cursor: 'pointer'
                   }}>
-                  {f === 'ALL' ? 'TODOS' : f === 'ASIGNACION_PENDIENTE' ? 'PEND. ASIGNACIÓN' : 'LISTO IMPRIMIR'}
+                  {f === 'ALL' ? 'TODOS' : f === 'ASIGNACION_PENDIENTE' ? 'PEND. ASIGNACIÓN' : f === 'LISTO_PARA_IMPRIMIR' ? 'LISTO IMPRIMIR' : '🚚 RUTAS LOGÍSTICA'}
                 </button>
               ))}
             </div>
@@ -2251,46 +2974,58 @@ export default function ExternalProcesses() {
               <p style={{ fontWeight: 700, fontSize: '0.85rem', textTransform: 'uppercase' }}>BUZÓN VACÍO — Sin notificaciones pendientes</p>
               <p style={{ fontSize: '0.7rem', marginTop: '0.25rem' }}>
                 {canAuthorize
-                  ? 'Aquí aparecerán los pedidos de Serigrafía/Bordado que requieren asignación de proveedor.'
-                  : 'Aquí aparecerán las notificaciones de pedidos listos para imprimir su etiqueta.'}
+                  ? 'Aquí aparecerán los pedidos de Serigrafía/Bordado que requieren asignación y alertas de rutas logísticas.'
+                  : 'Aquí aparecerán las notificaciones de pedidos listos para imprimir y alertas de rutas logísticas.'}
               </p>
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
               {notifications
                 .filter(n => inboxFilter === 'ALL' || n.type === inboxFilter)
-                .map(notif => (
+                .map(notif => {
+                  const isLogisticsAlert = notif.type === 'ALERTA_LOGISTICA'
+                  const isPendingAssign = notif.type === 'ASIGNACION_PENDIENTE'
+                  return (
                   <div key={notif.firestoreId} style={{
-                    background: notif.type === 'ASIGNACION_PENDIENTE' ? 'rgba(245,158,11,0.06)' : 'rgba(34,197,94,0.06)',
-                    border: `1px solid ${notif.type === 'ASIGNACION_PENDIENTE' ? 'rgba(245,158,11,0.25)' : 'rgba(34,197,94,0.25)'}`,
+                    background: isLogisticsAlert ? 'rgba(16,185,129,0.07)' : isPendingAssign ? 'rgba(245,158,11,0.06)' : 'rgba(34,197,94,0.06)',
+                    border: `1px solid ${isLogisticsAlert ? 'rgba(16,185,129,0.35)' : isPendingAssign ? 'rgba(245,158,11,0.25)' : 'rgba(34,197,94,0.25)'}`,
                     borderRadius: '1.25rem', padding: '1.25rem',
                     display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap'
                   }}>
                     <div style={{
                       width: 40, height: 40, borderRadius: '50%', flexShrink: 0,
-                      background: notif.type === 'ASIGNACION_PENDIENTE' ? 'rgba(245,158,11,0.2)' : 'rgba(34,197,94,0.2)',
+                      background: isLogisticsAlert ? 'rgba(16,185,129,0.2)' : isPendingAssign ? 'rgba(245,158,11,0.2)' : 'rgba(34,197,94,0.2)',
                       display: 'flex', alignItems: 'center', justifyContent: 'center'
                     }}>
-                      {notif.type === 'ASIGNACION_PENDIENTE' ? <Clock size={18} color="#f59e0b" /> : <CheckCircle size={18} color="#22c55e" />}
+                      {isLogisticsAlert ? <Truck size={18} color="#10b981" /> : isPendingAssign ? <Clock size={18} color="#f59e0b" /> : <CheckCircle size={18} color="#22c55e" />}
                     </div>
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <p style={{ fontWeight: 900, color: 'white', fontSize: '0.85rem', textTransform: 'uppercase' }}>
-                        {notif.type === 'ASIGNACION_PENDIENTE' ? '🕐 PENDIENTE DE ASIGNACIÓN' : '✅ LISTO PARA IMPRIMIR'}
+                        {isLogisticsAlert
+                          ? `🚚 ALERTA LOGÍSTICA: ${notif.route_type === 'ENTREGA' ? 'ENTREGA A PROVEEDOR' : 'RECOLECCIÓN CON PROVEEDOR'} (${SECTION_LABELS[notif.origin_section] || notif.origin_section || 'PROCESO'})`
+                          : isPendingAssign
+                            ? '🕐 PENDIENTE DE ASIGNACIÓN'
+                            : '✅ LISTO PARA IMPRIMIR'}
                       </p>
                       <p style={{ fontSize: '0.75rem', color: '#94a3b8', marginTop: '0.2rem' }}>
-                        📦 Pedido #{notif.pedido_num} · {notif.cliente} · {notif.section}
+                        📦 Pedido #{notif.pedido_num} · {notif.cliente} · {SECTION_LABELS[notif.section] || notif.section} {notif.record_id ? `· ${notif.record_id}` : ''}
                       </p>
                       <p style={{ fontSize: '0.7rem', color: '#64748b', marginTop: '0.1rem' }}>
-                        {notif.proceso_nombre} · {notif.total_piezas} pz
+                        {notif.proceso_nombre}{notif.total_piezas ? ` · ${notif.total_piezas} pz` : ''}
                         {notif.proveedor_nombre && ` · Proveedor: ${notif.proveedor_nombre}`}
                       </p>
+                      {notif.observaciones && (
+                        <p style={{ fontSize: '0.68rem', color: '#6ee7b7', marginTop: '0.15rem', fontWeight: 700 }}>
+                          Obs / Ruta: {notif.observaciones}
+                        </p>
+                      )}
                       <p style={{ fontSize: '0.65rem', color: '#475569', marginTop: '0.1rem' }}>
                         Registrado por {notif.created_by_name} · {notif.created_at ? new Date(notif.created_at).toLocaleString('es-MX') : ''}
                       </p>
                     </div>
-                    <div style={{ display: 'flex', gap: '0.5rem', flexShrink: 0 }}>
+                    <div style={{ display: 'flex', gap: '0.5rem', flexShrink: 0, flexWrap: 'wrap' }}>
                       {/* Designador: assign supplier */}
-                      {notif.type === 'ASIGNACION_PENDIENTE' && canAuthorize && (
+                      {isPendingAssign && canAuthorize && (
                         <button
                           onClick={() => { setSelectedNotification(notif); setAssignProveedor(''); setAssignCostoPorPrenda(''); setShowAssignModal(true); }}
                           style={{
@@ -2300,6 +3035,49 @@ export default function ExternalProcesses() {
                           }}>
                           🔐 ASIGNAR PROVEEDOR
                         </button>
+                      )}
+                      {/* Alerta logística: ir directo a RECOLECCIÓN o imprimir etiqueta de ruta */}
+                      {isLogisticsAlert && (
+                        <>
+                          <button
+                            onClick={() => {
+                              setActiveSection('RECOLECCION')
+                              setModuleTab('monitor')
+                              setShowCancelledOnly(false)
+                              setMonitorStageTab('capturados')
+                            }}
+                            style={{
+                              padding: '0.5rem 0.9rem', borderRadius: '0.75rem', border: 'none',
+                              background: 'rgba(16,185,129,0.2)', color: '#34d399',
+                              fontWeight: 900, fontSize: '0.7rem', textTransform: 'uppercase', cursor: 'pointer'
+                            }}>
+                            ➡️ VER EN RECOLECCIÓN
+                          </button>
+                          <button
+                            onClick={() => {
+                              const rec = {
+                                id: notif.record_id,
+                                pedido_num: notif.pedido_num,
+                                cliente: notif.cliente,
+                                proceso_nombre: notif.proceso_nombre,
+                                proveedor_nombre: notif.proveedor_nombre,
+                                total_piezas: notif.total_piezas || 0,
+                                observaciones: notif.observaciones || '',
+                                section: 'RECOLECCION',
+                                created_at: notif.created_at || new Date().toISOString()
+                              }
+                              setPendingPrintRecord(rec)
+                              setBoxCount(1)
+                              setShowBoxModal(true)
+                            }}
+                            style={{
+                              padding: '0.5rem 0.9rem', borderRadius: '0.75rem', border: 'none',
+                              background: 'rgba(59,130,246,0.18)', color: '#60a5fa',
+                              fontWeight: 900, fontSize: '0.7rem', textTransform: 'uppercase', cursor: 'pointer'
+                            }}>
+                            🖨️ ETIQUETA
+                          </button>
+                        </>
                       )}
                       {/* Operator: print label from completed notification */}
                       {notif.type === 'LISTO_PARA_IMPRIMIR' && (
@@ -2323,7 +3101,7 @@ export default function ExternalProcesses() {
                         onClick={async () => {
                           await updateDoc(doc(db, 'external_process_notifications', notif.firestoreId), { read: true, resolved_at: new Date().toISOString() })
                         }}
-                        title="Marcar como leído"
+                        title="Marcar como atendida / leída"
                         style={{
                           padding: '0.5rem', borderRadius: '0.75rem', border: 'none',
                           background: 'rgba(255,255,255,0.05)', color: '#64748b', cursor: 'pointer'
@@ -2332,7 +3110,7 @@ export default function ExternalProcesses() {
                       </button>
                     </div>
                   </div>
-                ))}
+                )})}
             </div>
           )}
         </div>
@@ -2415,6 +3193,168 @@ export default function ExternalProcesses() {
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ─── MODAL: PROGRAMAR RUTA / ALERTA A LOGÍSTICA (DESDE ARREGLOS / SERIGRAFÍA / BORDADO) ─── */}
+      {showLogisticsModal && logisticsSourceRecord && (
+        <div style={{
+          position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.85)', backdropFilter: 'blur(12px)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 165, padding: '1rem'
+        }}>
+          <div style={{
+            background: '#0f172a', border: '2px solid #10b981', borderRadius: '1.5rem', padding: '2rem', width: '100%', maxWidth: '480px',
+            boxShadow: '0 25px 50px -12px rgba(16,185,129,0.4)'
+          }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem' }}>
+              <h3 style={{ fontSize: '1.05rem', fontWeight: 1000, color: '#34d399', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <Truck size={20} color="#10b981" /> PROGRAMAR RUTA DE LOGÍSTICA
+              </h3>
+              <button onClick={() => { setShowLogisticsModal(false); setLogisticsSourceRecord(null); setLogisticsCreatedRoute(null); }} style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer' }}>
+                <X size={20} />
+              </button>
+            </div>
+
+            <div style={{ background: 'rgba(255,255,255,0.04)', borderRadius: '1rem', padding: '0.875rem', marginBottom: '1.25rem', fontSize: '0.78rem', color: '#94a3b8' }}>
+              <p><strong style={{ color: 'white' }}>Origen:</strong> {SECTION_LABELS[logisticsSourceRecord.section] || logisticsSourceRecord.section} ({logisticsSourceRecord.id})</p>
+              <p style={{ marginTop: '0.25rem' }}><strong style={{ color: 'white' }}>Pedido / Cliente:</strong> #{logisticsSourceRecord.pedido_num} — {logisticsSourceRecord.cliente}</p>
+              <p style={{ marginTop: '0.25rem' }}><strong style={{ color: 'white' }}>Proceso(s):</strong> {logisticsSourceRecord.proceso_nombre} ({logisticsSourceRecord.total_piezas} PZ)</p>
+            </div>
+
+            {logisticsCreatedRoute ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                <div style={{ padding: '1rem', borderRadius: '1rem', background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(16,185,129,0.4)', color: '#6ee7b7', fontSize: '0.82rem', fontWeight: 900 }}>
+                  ✅ Ruta programada y alerta enviada a Logística ({logisticsCreatedRoute.id}). Ya aparece en RECOLECCIÓN y en el Buzón de Logística.
+                </div>
+                <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const created = logisticsCreatedRoute
+                      setShowLogisticsModal(false)
+                      setLogisticsSourceRecord(null)
+                      setLogisticsCreatedRoute(null)
+                      setPendingPrintRecord(created)
+                      setBoxCount(1)
+                      setShowBoxModal(true)
+                    }}
+                    style={{
+                      flex: 1, padding: '0.75rem', borderRadius: '0.75rem', border: 'none', cursor: 'pointer',
+                      background: 'linear-gradient(135deg,#3b82f6,#1d4ed8)', color: 'white', fontWeight: 1000, fontSize: '0.8rem', textTransform: 'uppercase'
+                    }}
+                  >
+                    🖨️ IMPRIMIR ETIQUETA RUTA
+                  </button>
+                  {canSeeRecoleccion && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowLogisticsModal(false)
+                        setLogisticsSourceRecord(null)
+                        setLogisticsCreatedRoute(null)
+                        setActiveSection('RECOLECCION')
+                        setModuleTab('monitor')
+                        setShowCancelledOnly(false)
+                        setMonitorStageTab('capturados')
+                      }}
+                      style={{
+                        flex: 1, padding: '0.75rem', borderRadius: '0.75rem', border: 'none', cursor: 'pointer',
+                        background: 'linear-gradient(135deg,#10b981,#047857)', color: 'white', fontWeight: 1000, fontSize: '0.8rem', textTransform: 'uppercase'
+                      }}
+                    >
+                      ➡️ IR A RECOLECCIÓN
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                <div>
+                  <label style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase', display: 'block', marginBottom: '0.4rem' }}>
+                    TIPO DE RUTA PARA LOGÍSTICA *
+                  </label>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem' }}>
+                    {[
+                      { id: 'ENTREGA', label: '📦 ENTREGA A PROVEEDOR', desc: 'Llevar material al taller' },
+                      { id: 'RECOLECCION', label: '🚚 RECOGER CON PROVEEDOR', desc: 'Recolectar pedido terminado' }
+                    ].map(opt => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setLogisticsRouteType(opt.id)}
+                        style={{
+                          padding: '0.75rem', borderRadius: '0.75rem', cursor: 'pointer', textAlign: 'left',
+                          background: logisticsRouteType === opt.id ? 'rgba(16,185,129,0.2)' : 'rgba(255,255,255,0.04)',
+                          border: `1.5px solid ${logisticsRouteType === opt.id ? '#10b981' : 'rgba(255,255,255,0.1)'}`,
+                          color: logisticsRouteType === opt.id ? 'white' : '#94a3b8'
+                        }}
+                      >
+                        <div style={{ fontSize: '0.72rem', fontWeight: 1000 }}>{opt.label}</div>
+                        <div style={{ fontSize: '0.62rem', color: logisticsRouteType === opt.id ? '#6ee7b7' : '#64748b', marginTop: '0.15rem' }}>{opt.desc}</div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase', display: 'block', marginBottom: '0.3rem' }}>
+                    PROVEEDOR / DESTINO *
+                  </label>
+                  <input
+                    type="text"
+                    value={logisticsSupplier}
+                    onChange={e => setLogisticsSupplier(e.target.value)}
+                    placeholder="Nombre del proveedor o taller..."
+                    style={{
+                      width: '100%', background: 'rgba(2,6,23,0.9)', border: '1px solid rgba(16,185,129,0.35)', borderRadius: '0.75rem',
+                      padding: '0.65rem 0.875rem', color: 'white', fontWeight: 800, fontSize: '0.85rem', outline: 'none'
+                    }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ fontSize: '0.65rem', fontWeight: 1000, color: '#94a3b8', textTransform: 'uppercase', display: 'block', marginBottom: '0.3rem' }}>
+                    INSTRUCCIONES / NOTAS PARA LOGÍSTICA (HORARIO, PAGO, CONTACTO)
+                  </label>
+                  <textarea
+                    rows="3"
+                    maxLength={250}
+                    value={logisticsNotes}
+                    onChange={e => setLogisticsNotes(e.target.value.slice(0, 250))}
+                    placeholder="Ej: Recoger a partir de las 3pm, preguntar por encargado, pago en efectivo..."
+                    style={{
+                      width: '100%', background: 'rgba(2,6,23,0.9)', border: '1px solid rgba(255,255,255,0.12)', borderRadius: '0.75rem',
+                      padding: '0.65rem 0.875rem', color: 'white', fontWeight: 700, fontSize: '0.82rem', outline: 'none', resize: 'vertical'
+                    }}
+                  />
+                </div>
+
+                <div style={{ display: 'flex', gap: '0.75rem', marginTop: '0.25rem' }}>
+                  <button
+                    type="button"
+                    onClick={() => { setShowLogisticsModal(false); setLogisticsSourceRecord(null); }}
+                    style={{ flex: 1, padding: '0.75rem', borderRadius: '0.75rem', background: 'rgba(255,255,255,0.05)', color: '#94a3b8', fontWeight: 900, fontSize: '0.8rem', border: 'none', cursor: 'pointer', textTransform: 'uppercase' }}
+                  >
+                    CANCELAR
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCreateLogisticsRoute}
+                    disabled={logisticsSaving || !logisticsSupplier.trim()}
+                    style={{
+                      flex: 2, padding: '0.75rem', borderRadius: '0.75rem', border: 'none',
+                      cursor: (logisticsSaving || !logisticsSupplier.trim()) ? 'not-allowed' : 'pointer',
+                      background: logisticsSupplier.trim() ? 'linear-gradient(135deg,#10b981,#047857)' : 'rgba(255,255,255,0.05)',
+                      color: logisticsSupplier.trim() ? 'white' : '#475569', fontWeight: 1000, fontSize: '0.82rem', textTransform: 'uppercase',
+                      display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.4rem'
+                    }}
+                  >
+                    <Send size={15} /> {logisticsSaving ? 'PROGRAMANDO...' : 'ENVIAR ALERTA A LOGÍSTICA'}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -2832,10 +3772,10 @@ export default function ExternalProcesses() {
               {/* Header Bar */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', borderBottom: '3.5pt solid #000', paddingBottom: '3px', marginBottom: '8px' }}>
                 <span style={{ fontWeight: 950, fontSize: '13pt', textTransform: 'uppercase', letterSpacing: '0.3pt' }}>
-                  AIRMAN WMS - PROCESO EXTERNO ({selectedLabelRecord.section})
+                  AIRMAN WMS - PROCESO EXTERNO ({SECTION_LABELS[selectedLabelRecord.section] || selectedLabelRecord.section})
                 </span>
                 <span style={{ fontWeight: 800, fontSize: '11pt', color: '#000' }}>
-                  {new Date(selectedLabelRecord.created_at).toLocaleDateString('es-MX')}
+                  {formatDateDDMMYYYY(selectedLabelRecord.created_at)}
                 </span>
               </div>
 
@@ -2844,13 +3784,17 @@ export default function ExternalProcesses() {
                 
                 {/* Left Column: Operator Captured Information */}
                 <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', textAlign: 'left', minWidth: 0 }}>
-                  <div style={{ display: 'flex', gap: '8px', alignItems: 'baseline' }}>
+                  <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
                     <span style={{ fontSize: '15pt', fontWeight: 1000, color: '#000', letterSpacing: '-0.02em' }}>
                       PEDIDO: #{selectedLabelRecord.pedido_num}
                     </span>
-                    <span style={{ fontSize: '13pt', fontWeight: 900, color: '#000' }}>
-                      ({selectedLabelRecord.total_piezas} PZ)
-                    </span>
+                    {selectedLabelRecord.section === 'RECOLECCION' ? (
+                      <span style={{ display: 'inline-block', width: '16px', height: '16px', border: '2pt solid #000', borderRadius: '2px' }} title="Check validación" />
+                    ) : (
+                      <span style={{ fontSize: '13pt', fontWeight: 900, color: '#000' }}>
+                        ({selectedLabelRecord.total_piezas} PZ)
+                      </span>
+                    )}
                   </div>
 
                   <div style={{ fontSize: '10.5pt', lineHeight: 1.25, wordBreak: 'break-word', overflowWrap: 'break-word', whiteSpace: 'normal' }}>
@@ -2862,10 +3806,13 @@ export default function ExternalProcesses() {
                   </div>
 
                   <div style={{ fontSize: '10.5pt', lineHeight: 1.25, wordBreak: 'break-word', overflowWrap: 'break-word', whiteSpace: 'normal' }}>
-                    <b style={{ fontWeight: 900 }}>PROVEEDOR:</b> <span style={{ fontWeight: 800, textTransform: 'uppercase' }}>{selectedLabelRecord.proveedor_nombre || 'SIN ASIGNAR'}</span>
+                    <b style={{ fontWeight: 900 }}>
+                      {selectedLabelRecord.section === 'RECOLECCION' ? 'PROVEEDOR / # COTIZACIÓN:' : 'PROVEEDOR:'}
+                    </b>{' '}
+                    <span style={{ fontWeight: 800, textTransform: 'uppercase' }}>{selectedLabelRecord.proveedor_nombre || 'SIN ASIGNAR'}</span>
                   </div>
 
-                  {/* Observaciones (Multi-línea completo sin corte ni puntos suspensivos) */}
+                  {/* Observaciones / Método de Pago (Multi-línea completo sin corte) */}
                   {selectedLabelRecord.observaciones && (
                     <div style={{
                       fontSize: '9.5pt',
@@ -2873,14 +3820,17 @@ export default function ExternalProcesses() {
                       color: '#000',
                       background: '#f8fafc',
                       border: '1.5pt solid #000',
-                      padding: '3px 8px',
+                      padding: '4px 8px',
                       borderRadius: '4px',
                       wordBreak: 'break-word',
                       overflowWrap: 'break-word',
                       whiteSpace: 'normal',
                       marginTop: '2px'
                     }}>
-                      <b style={{ fontWeight: 900 }}>OBS:</b> <span style={{ fontWeight: 700 }}>{selectedLabelRecord.observaciones}</span>
+                      <b style={{ fontWeight: 900 }}>
+                        {selectedLabelRecord.section === 'RECOLECCION' ? 'OBS / MÉTODO DE PAGO:' : 'OBS:'}
+                      </b>{' '}
+                      <span style={{ fontWeight: 700 }}>{selectedLabelRecord.observaciones}</span>
                     </div>
                   )}
                 </div>
@@ -2890,22 +3840,34 @@ export default function ExternalProcesses() {
                   <div style={{ background: '#ffffff', padding: '2px', borderRadius: '4px' }}>
                     <QRCodeSVG value={selectedLabelRecord.id} size={105} level="M" includeMargin={false} />
                   </div>
-                  <span style={{ fontSize: '7.5pt', fontWeight: 900, marginTop: '3px', letterSpacing: '-0.02em', textAlign: 'center' }}>
+                  <span style={{ fontSize: '7.5pt', fontWeight: 900, marginTop: '3px', letterSpacing: '-0.02em', textAlign: 'center', wordBreak: 'break-all' }}>
                     {selectedLabelRecord.id}
                   </span>
                 </div>
 
               </div>
 
-              {/* Safety Legend & Supplier Signature Line */}
-              <div style={{ marginTop: '8px', paddingTop: '5px', borderTop: '2.5pt solid #000', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: '4px' }}>
-                <div style={{ fontSize: '8.5pt', fontWeight: 900, color: '#000', textTransform: 'uppercase', letterSpacing: '-0.01em' }}>
-                  ⚠️ CUIDAR LA VISIBILIDAD DE LA ETIQUETA
+              {/* Safety Legend & Signature Line(s) */}
+              {selectedLabelRecord.section === 'RECOLECCION' ? (
+                <div style={{ marginTop: '8px', paddingTop: '6px', borderTop: '2.5pt solid #000', display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px', fontSize: '8.5pt', fontWeight: 900, color: '#000' }}>
+                    <span>ENTREGADO (FIRMA): _____________________</span>
+                    <span>RECIBIDO (FIRMA): _____________________</span>
+                  </div>
+                  <div style={{ fontSize: '8pt', fontWeight: 900, color: '#000', textTransform: 'uppercase', letterSpacing: '-0.01em' }}>
+                    ⚠️ CUIDAR LA VISIBILIDAD DE LA ETIQUETA
+                  </div>
                 </div>
-                <div style={{ fontSize: '9pt', fontWeight: 900, color: '#000' }}>
-                  RECIBIDO (FIRMA): _________________________
+              ) : (
+                <div style={{ marginTop: '8px', paddingTop: '5px', borderTop: '2.5pt solid #000', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: '4px' }}>
+                  <div style={{ fontSize: '8.5pt', fontWeight: 900, color: '#000', textTransform: 'uppercase', letterSpacing: '-0.01em' }}>
+                    ⚠️ CUIDAR LA VISIBILIDAD DE LA ETIQUETA
+                  </div>
+                  <div style={{ fontSize: '9pt', fontWeight: 900, color: '#000' }}>
+                    RECIBIDO (FIRMA): _________________________
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
 
             <div style={{ display: 'flex', gap: '0.75rem', marginTop: '1.5rem', flexWrap: 'wrap' }}>
