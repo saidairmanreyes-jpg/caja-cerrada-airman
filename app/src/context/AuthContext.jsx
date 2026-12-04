@@ -37,6 +37,7 @@ const DEFAULT_PERMISSIONS = {
   maquila_consumptions: false,
   maquila_discounted: false,
   maquila_capture: false,
+  maquila_catalog: false,
   kanban: false,
   kanban_view: false,
   kanban_edit: false,

@@ -82,6 +82,7 @@ const PERMISSION_GROUPS = [
       { key: 'maquila_consumptions', label: 'CONSUMOS' },
       { key: 'maquila_discounted', label: 'DESCONTADOS' },
       { key: 'maquila_capture', label: 'CAPTURA' },
+      { key: 'maquila_catalog', label: 'CATÁLOGO DE INSUMOS (AVÍOS / TELA)' },
     ]
   },
   ...(FEATURE_FLAGS.KANBAN_ENABLED
@@ -185,6 +186,7 @@ const DEFAULT_WORKER_PERMISSIONS = {
   maquila_consumptions: false,
   maquila_discounted: false,
   maquila_capture: false,
+  maquila_catalog: false,
   kanban: false,
   kanban_view: false,
   kanban_edit: false,

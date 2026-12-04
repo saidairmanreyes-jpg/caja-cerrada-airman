@@ -1,8 +1,11 @@
 import { useState, useEffect, useCallback } from 'react'
 import { supabase } from '../supabaseClient'
+import { db } from '../firebase'
+import { doc, onSnapshot } from 'firebase/firestore'
 import { useAuth } from '../context/AuthContext'
 import * as XLSX from 'xlsx'
 import MaquilaHacienda from './MaquilaHacienda'
+import MaquilaCatalog from './MaquilaCatalog'
 
 
 // ─── Estilos Generales ───────────────────────────────────────────
@@ -74,6 +77,7 @@ function MaquilaAdminTabs() {
     (isAdmin || hasPermission('maquila_consumptions')) && { id: 'dashboard',  label: 'CONSUMOS',    color: '#94a3b8' },
     (isAdmin || hasPermission('maquila_discounted')) && { id: 'discounted', label: 'DESCONTADOS', color: '#4ade80' },
     (isAdmin || hasPermission('maquila_capture')) && { id: 'capture',    label: 'CAPTURA',      color: '#94a3b8' },
+    (isAdmin || hasPermission('maquila_catalog') || hasPermission('maquila_consumptions')) && { id: 'catalog', label: 'CATÁLOGO DE INSUMOS', color: '#38bdf8' },
     (isAdmin || hasPermission('maquila_capture') || hasPermission('maquila_consumptions')) && { id: 'mailbox', label: 'BUZÓN', color: '#a78bfa', isMailbox: true },
   ].filter(Boolean)
 
@@ -138,6 +142,7 @@ function MaquilaAdminTabs() {
         {activeTab === 'dashboard'  && <MaquilaDashboard />}
         {activeTab === 'discounted' && <MaquilaDiscounted />}
         {activeTab === 'capture'    && <MaquilaCapture />}
+        {activeTab === 'catalog'    && <MaquilaCatalog />}
         {activeTab === 'mailbox'    && <MaquilaMailbox />}
       </div>
     </div>
@@ -420,6 +425,7 @@ function MaquilaMailbox() {
 // ─── Componente: Formulario de Captura para Maquileros ──────────
 function MaquilaCapture() {
   const [catalog, setCatalog] = useState([])
+  const [inactiveMap, setInactiveMap] = useState({})
   const [loading, setLoading] = useState(false)
 
   const [opNumber, setOpNumber] = useState('')
@@ -482,10 +488,27 @@ function MaquilaCapture() {
     }
   }, [])
 
+  const fetchCatalog = useCallback(async () => {
+    const { data } = await supabase.from('maquila_catalog').select('*').order('short_description')
+    setCatalog(data || [])
+  }, [])
+
   useEffect(() => {
-    supabase.from('maquila_catalog').select('*').order('short_description').then(({ data }) => {
-      setCatalog(data || [])
-    })
+    fetchCatalog()
+
+    // Sincronización en tiempo real con Supabase + evento local inmediato desde CATÁLOGO DE INSUMOS
+    const channel = supabase
+      .channel('maquila_capture_catalog_realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'maquila_catalog' }, fetchCatalog)
+      .subscribe()
+
+    const unsubStatus = onSnapshot(
+      doc(db, 'config', 'maquila_catalog_status'),
+      (snap) => {
+        setInactiveMap(snap.exists() ? (snap.data()?.inactive_ids || {}) : {})
+      },
+      () => {}
+    )
 
     // Escuchar evento de edición disparado desde el Buzón de Notificaciones
     const handleEditEvent = (e) => {
@@ -493,11 +516,20 @@ function MaquilaCapture() {
       loadRejectedOp(opNum)
     }
     window.addEventListener('maquila_edit_op', handleEditEvent)
-    return () => window.removeEventListener('maquila_edit_op', handleEditEvent)
-  }, [loadRejectedOp])
+    window.addEventListener('maquila_catalog_updated', fetchCatalog)
+    return () => {
+      supabase.removeChannel(channel)
+      unsubStatus()
+      window.removeEventListener('maquila_edit_op', handleEditEvent)
+      window.removeEventListener('maquila_catalog_updated', fetchCatalog)
+    }
+  }, [fetchCatalog, loadRejectedOp])
 
-  const telas = catalog.filter(c => c.category?.toUpperCase().includes('TELA'))
-  const avios = catalog.filter(c => c.category?.toUpperCase().includes('AVIO') || c.category?.toUpperCase().includes('AVÍO'))
+  const isCatalogActive = (c) => c.is_active !== false && !inactiveMap[c.id]
+  const allTelas = catalog.filter(c => c.category?.toUpperCase().includes('TELA'))
+  const allAvios = catalog.filter(c => c.category?.toUpperCase().includes('AVIO') || c.category?.toUpperCase().includes('AVÍO'))
+  const telas = allTelas.filter(isCatalogActive)
+  const avios = allAvios.filter(isCatalogActive)
 
   const handleSave = async (e) => {
     e.preventDefault()
@@ -523,13 +555,13 @@ function MaquilaCapture() {
     setSaving(true)
     
     // Obtener modelo base del primer elemento de tela si existe
-    const firstTela = validTelas[0] ? telas.find(t => t.id === validTelas[0].catalog_id) : null
+    const firstTela = validTelas[0] ? allTelas.find(t => t.id === validTelas[0].catalog_id) : null
     const baseModel = firstTela?.model || 'SN'
 
     // SUMA EN AUTOMÁTICO AL CAPTURAR (Consolidar en memoria por catalog_id para evitar duplicados en la BD)
     const consolidatedTelas = {}
     for (const lt of validTelas) {
-      const selTela = telas.find(t => t.id === lt.catalog_id)
+      const selTela = allTelas.find(t => t.id === lt.catalog_id)
       if (selTela) {
         const key = selTela.id
         if (!consolidatedTelas[key]) {
@@ -555,7 +587,7 @@ function MaquilaCapture() {
 
     const consolidatedAvios = {}
     for (const la of validAvios) {
-      const selAvio = avios.find(a => a.id === la.catalog_id)
+      const selAvio = allAvios.find(a => a.id === la.catalog_id)
       if (selAvio) {
         const key = selAvio.id
         if (!consolidatedAvios[key]) {
@@ -727,8 +759,9 @@ function MaquilaCapture() {
               </div>
               
               {telaLines.map((line, idx) => {
-                const selObj = telas.find(t => t.id === line.catalog_id)
+                const selObj = allTelas.find(t => t.id === line.catalog_id)
                 const umed = selObj ? selObj.unit_of_measure : 'U'
+                const optionsTelas = selObj && !isCatalogActive(selObj) ? [selObj, ...telas] : telas
                 return (
                   <div key={line.id} style={{ display: 'flex', gap: '0.5rem', marginBottom: '1rem', background: 'rgba(239,68,68,0.02)', padding: '0.75rem', borderRadius: '0.75rem', border: '1px solid rgba(239,68,68,0.1)' }}>
                     <div style={{ flex: 1 }}>
@@ -736,7 +769,7 @@ function MaquilaCapture() {
                           const newArr = [...telaLines]; newArr[idx].catalog_id = e.target.value; setTelaLines(newArr)
                         }} style={{ ...inputStyle, padding: '0.5rem', fontSize: '0.8rem', background: '#0f172a' }}>
                         <option value="">-- Seleccionar Tela --</option>
-                        {telas.map(c => <option key={c.id} value={c.id}>{c.short_description}</option>)}
+                        {optionsTelas.map(c => <option key={c.id} value={c.id}>{c.short_description} ({c.internal_code}){!isCatalogActive(c) ? ' [INACTIVO]' : ''}</option>)}
                       </select>
                     </div>
                     <div style={{ width: '80px' }}>
@@ -762,8 +795,9 @@ function MaquilaCapture() {
               </div>
               
               {avioLines.map((line, idx) => {
-                const selObj = avios.find(a => a.id === line.catalog_id)
+                const selObj = allAvios.find(a => a.id === line.catalog_id)
                 const umed = selObj ? selObj.unit_of_measure : 'U'
+                const optionsAvios = selObj && !isCatalogActive(selObj) ? [selObj, ...avios] : avios
                 return (
                   <div key={line.id} style={{ display: 'flex', gap: '0.5rem', marginBottom: '1rem', background: 'rgba(34,197,94,0.02)', padding: '0.75rem', borderRadius: '0.75rem', border: '1px solid rgba(34,197,94,0.1)' }}>
                     <div style={{ flex: 1 }}>
@@ -771,7 +805,7 @@ function MaquilaCapture() {
                           const newArr = [...avioLines]; newArr[idx].catalog_id = e.target.value; setAvioLines(newArr)
                         }} style={{ ...inputStyle, padding: '0.5rem', fontSize: '0.8rem', background: '#0f172a' }}>
                         <option value="">-- Seleccionar Avío --</option>
-                        {avios.map(c => <option key={c.id} value={c.id}>{c.short_description}</option>)}
+                        {optionsAvios.map(c => <option key={c.id} value={c.id}>{c.short_description} ({c.internal_code}){!isCatalogActive(c) ? ' [INACTIVO]' : ''}</option>)}
                       </select>
                     </div>
                     <div style={{ width: '80px' }}>
@@ -845,6 +879,7 @@ function MaquilaDashboard() {
       }
       const { error } = await supabase.from('maquila_catalog').upsert([payload], { onConflict: 'internal_code,short_description', ignoreDuplicates: true })
       if (error) throw error
+      window.dispatchEvent(new CustomEvent('maquila_catalog_updated'))
       alert('¡Código agregado exitosamente al catálogo!')
       setShowManualCodeModal(false)
       setManualCode({ internal_code: '', description: '', short_description: '', category: '', unit_of_measure: '', model: '' })
@@ -924,6 +959,7 @@ function MaquilaDashboard() {
         if (rowsToInsert.length > 0) {
            const { error } = await supabase.from('maquila_catalog').upsert(rowsToInsert, { onConflict: 'internal_code,short_description', ignoreDuplicates: true })
            if (error) throw error
+           window.dispatchEvent(new CustomEvent('maquila_catalog_updated'))
            alert(`¡Catálogo actualizado con ${rowsToInsert.length} filas verificadas!`)
         } else {
            alert("No se detectaron filas válidas en el Excel")
