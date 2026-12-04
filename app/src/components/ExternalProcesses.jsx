@@ -26,6 +26,7 @@ const SECTION_LABELS = {
   SERIGRAFIA: 'SERIGRAFÍA',
   BORDADO: 'BORDADO',
   RECOLECCION: 'RECOLECCIÓN',
+  INC: 'INC (INCIDENCIAS)',
 }
 
 const formatDateDDMMYYYY = (dateInput) => {
@@ -3104,7 +3105,11 @@ export default function ExternalProcesses() {
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <p style={{ fontWeight: 900, color: 'white', fontSize: '0.85rem', textTransform: 'uppercase' }}>
                         {isLogisticsAlert
-                          ? `🚚 ALERTA LOGÍSTICA: ${notif.route_type === 'ENTREGA' ? 'ENTREGA A PROVEEDOR' : 'RECOLECCIÓN CON PROVEEDOR'} (${SECTION_LABELS[notif.origin_section] || notif.origin_section || 'PROCESO'})`
+                          ? `🚚 ALERTA LOGÍSTICA: ${
+                              notif.origin_section === 'INC'
+                                ? (notif.route_type === 'ENTREGA' ? 'ENTREGA LOCAL A CLIENTE' : 'RECOLECCIÓN CON CLIENTE')
+                                : (notif.route_type === 'ENTREGA' ? 'ENTREGA A PROVEEDOR' : 'RECOLECCIÓN CON PROVEEDOR')
+                            } (${SECTION_LABELS[notif.origin_section] || notif.origin_section || 'PROCESO'})`
                           : isPendingAssign
                             ? '🕐 PENDIENTE DE ASIGNACIÓN'
                             : '✅ LISTO PARA IMPRIMIR'}

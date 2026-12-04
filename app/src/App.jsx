@@ -8,6 +8,7 @@ import Inventory from './components/Inventory'
 import Admin from './components/Admin'
 import PickingQueue from './components/PickingQueue'
 import ExternalProcesses from './components/ExternalProcesses'
+import Incidents from './components/Incidents'
 import Login from './components/Login'
 import Maquila from './components/Maquila'
 import { useAuth } from './context/AuthContext'
@@ -29,6 +30,7 @@ export default function App() {
     ...(hasPermission('picking') ? [{ id: 'picking', label: 'SURTIDO', icon: '📦' }] : []),
     ...(hasPermission('monitor') ? [{ id: 'monitor', label: 'MONITOR', icon: '📊' }] : []),
     ...(hasPermission('external_processes') ? [{ id: 'external_processes', label: 'PROCESOS EXTERNOS', icon: '🧵' }] : []),
+    ...(hasPermission('inc') ? [{ id: 'inc', label: 'INC (INCIDENCIAS)', icon: '🚨' }] : []),
     ...(hasPermission('inventory') ? [{ id: 'inventory', label: 'INVENTARIO', icon: '🏢' }] : []),
     ...(hasPermission('maquila') ? [{ id: 'maquila', label: 'MAQUILA', icon: '✂️' }] : []),
     ...(FEATURE_FLAGS.KANBAN_ENABLED && hasPermission('kanban') ? [{ id: 'kanban', label: 'KANBAN', icon: '📋' }] : []),
@@ -224,6 +226,7 @@ export default function App() {
             {activeTab === 'picking' && <Picking />}
             {activeTab === 'monitor' && <PickingQueue />}
             {activeTab === 'external_processes' && <ExternalProcesses />}
+            {activeTab === 'inc' && <Incidents />}
             {activeTab === 'inventory' && <Inventory />}
             {activeTab === 'maquila' && <Maquila />}
             {FEATURE_FLAGS.KANBAN_ENABLED && activeTab === 'kanban' && (

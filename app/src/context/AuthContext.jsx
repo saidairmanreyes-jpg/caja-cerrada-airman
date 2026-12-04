@@ -27,6 +27,11 @@ const DEFAULT_PERMISSIONS = {
   external_processes_recoleccion: false,
   external_processes_authorize: false,
   external_processes_manual_quote: false,
+  inc: false,
+  inc_capture: false,
+  inc_monitor: false,
+  inc_costs: false,
+  inc_reports: false,
   maquila: false,
   maquila_hacienda: false,
   maquila_consumptions: false,
@@ -100,6 +105,7 @@ export function AuthProvider({ children }) {
                 external_processes_arreglos: true, external_processes_serigrafia: true,
                 external_processes_bordado: true, external_processes_recoleccion: true, external_processes_authorize: true,
                 external_processes_manual_quote: true,
+                inc: true, inc_capture: true, inc_monitor: true, inc_costs: true, inc_reports: true,
                 kanban: true, kanban_view: true, kanban_edit: true, kanban_authorize_planning: true
               },
               createdAt: new Date().toISOString()
@@ -149,6 +155,8 @@ export function AuthProvider({ children }) {
   }
 
   const hasAnyAdminPermission = profile?.role === 'master' || profile?.permissions?.admin === true
+  const assignedAreas = Array.isArray(profile?.assigned_areas) ? profile.assigned_areas : []
+  const hasAssignedArea = (areaKey) => assignedAreas.includes(areaKey)
 
   const value = {
     user,
@@ -159,6 +167,8 @@ export function AuthProvider({ children }) {
     changeWarehouse,
     hasPermission,
     hasAnyAdminPermission,
+    assignedAreas,
+    hasAssignedArea,
     isAdmin: profile?.role === 'master',
     isOperator: profile?.role === 'operator',
     isMaquila: profile?.role === 'maquila',

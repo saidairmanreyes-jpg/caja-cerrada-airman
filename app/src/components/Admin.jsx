@@ -10,6 +10,7 @@ import StandardsManager from './StandardsManager'
 import MassLabelPrinting from './MassLabelPrinting'
 import { useAuth } from '../context/AuthContext'
 import { FEATURE_FLAGS, KANBAN_PERMISSION_KEYS } from '../config/featureFlags'
+import { INC_WORK_AREAS, INC_AREA_MAP } from '../config/incAreas'
 
 // ─── Permission config ───────────────────────────────────────────────────────
 const PERMISSION_GROUPS = [
@@ -50,6 +51,18 @@ const PERMISSION_GROUPS = [
       { key: 'external_processes_recoleccion', label: '8. 🚚 CAPTURA Y PROCESAMIENTO DE RECOLECCIÓN (COMPRAS / LOGÍSTICA)' },
       { key: 'external_processes_authorize', label: '9. 🔐 AUTORIZAR ASIGNACIÓN DE PROVEEDOR (DESIGNADOR)' },
       { key: 'external_processes_manual_quote', label: '10. INGRESAR / AUTORIZAR COTIZACIÓN MANUAL' },
+    ]
+  },
+  {
+    id: 'inc',
+    label: 'INC (INCIDENCIAS)',
+    description: 'TRAZABILIDAD QR DE REPOSICIONES POR INCIDENCIAS DE CALIDAD',
+    color: '#f43f5e',
+    items: [
+      { key: 'inc_capture', label: '1. CAPTURA Y REGISTRO DE INCIDENCIAS (CALIDAD)' },
+      { key: 'inc_monitor', label: '2. MONITOR DE SEGUIMIENTO Y ESCANEO QR POR ÁREA' },
+      { key: 'inc_costs', label: '3. VER COSTOS DE PEDIDO E INCIDENCIA ($)' },
+      { key: 'inc_reports', label: '4. EXPORTAR EXCEL (AUDITORÍA) Y CSV' },
     ]
   },
   {
@@ -162,6 +175,11 @@ const DEFAULT_WORKER_PERMISSIONS = {
   external_processes_recoleccion: false,
   external_processes_authorize: false,
   external_processes_manual_quote: false,
+  inc: false,
+  inc_capture: false,
+  inc_monitor: false,
+  inc_costs: false,
+  inc_reports: false,
   maquila: false,
   maquila_hacienda: false,
   maquila_consumptions: false,
@@ -458,12 +476,16 @@ function WorkerPermissionCard({ worker, onSaved }) {
 
 // ─── Main Admin Component ────────────────────────────────────────────────────
 export default function Admin() {
-  const { activeWarehouse, isAdmin, hasPermission } = useAuth()
+  const { user, activeWarehouse, isAdmin, hasPermission } = useAuth()
   const [products, setProducts] = useState([])
   const [workers, setWorkers] = useState([])
   const [loading, setLoading] = useState(true)
   const [newProduct, setNewProduct] = useState({ code: '', description: '' })
-  const [newWorker, setNewWorker] = useState({ name: '', email: '', password: '', warehouse: 'MATRIZ', role: 'operator' })
+  const [newWorker, setNewWorker] = useState({ name: '', email: '', password: '', warehouse: 'MATRIZ', role: 'operator', assigned_areas: [] })
+  const [editingWorkerId, setEditingWorkerId] = useState(null)
+  const [draftAreas, setDraftAreas] = useState([])
+  const [draftRole, setDraftRole] = useState('operator')
+  const [savingWorkerConfig, setSavingWorkerConfig] = useState(false)
   const [message, setMessage] = useState(null)
   const [activeTab, setActiveTab] = useState(() => {
     // Default to first permitted tab
@@ -489,9 +511,14 @@ export default function Admin() {
       const querySnapshot = await getDocs(collection(db, 'profiles'))
       querySnapshot.forEach((docSnap) => {
         const role = docSnap.data().role
-        if (role === 'operator' || role === 'sales' || role === 'maquila') {
+        if (role === 'master' || role === 'operator' || role === 'sales' || role === 'maquila') {
           workersList.push({ id: docSnap.id, ...docSnap.data() })
         }
+      })
+      workersList.sort((a, b) => {
+        if (a.role === 'master' && b.role !== 'master') return -1
+        if (b.role === 'master' && a.role !== 'master') return 1
+        return String(a.name || '').localeCompare(String(b.name || ''))
       })
     } catch (err) {
       console.error(err)
@@ -529,33 +556,88 @@ export default function Admin() {
       await signOut(secondaryAuth)
 
       let defaultPerms = { ...DEFAULT_WORKER_PERMISSIONS }
-      if (newWorker.role === 'operator') {
-        defaultPerms = { ...defaultPerms, reception: true, picking: true, monitor: true, inventory: true, external_processes: true }
-      } else if (newWorker.role === 'sales') {
+      const effectiveRole = (newWorker.role === 'master' && isAdmin) ? 'master' : newWorker.role
+      if (effectiveRole === 'master') {
+        Object.keys(defaultPerms).forEach(k => { defaultPerms[k] = true })
+      } else if (effectiveRole === 'operator') {
+        defaultPerms = { ...defaultPerms, reception: true, picking: true, monitor: true, inventory: true, external_processes: true, inc: true, inc_monitor: true }
+      } else if (effectiveRole === 'sales') {
         defaultPerms = { ...defaultPerms, external_processes: true }
-      } else if (newWorker.role === 'maquila') {
+      } else if (effectiveRole === 'maquila') {
         defaultPerms = { ...defaultPerms, maquila: true, maquila_hacienda: true }
       }
 
       await setDoc(doc(db, 'profiles', newUid), {
         email: newWorker.email,
         name: newWorker.name.toUpperCase(),
-        role: newWorker.role,
+        role: effectiveRole,
         warehouse: newWorker.warehouse,
+        assigned_areas: Array.isArray(newWorker.assigned_areas) ? newWorker.assigned_areas : [],
         permissions: defaultPerms,
         createdAt: new Date().toISOString()
       })
 
       let roleName = 'OPERADOR'
-      if (newWorker.role === 'sales') roleName = 'VENDEDOR'
-      if (newWorker.role === 'maquila') roleName = 'PROVEEDOR MAQUILA'
+      if (effectiveRole === 'master') roleName = 'MASTER'
+      if (effectiveRole === 'sales') roleName = 'VENDEDOR'
+      if (effectiveRole === 'maquila') roleName = 'PROVEEDOR MAQUILA'
 
       showMessage('SUCCESS', roleName + ' REGISTRADO EN ' + newWorker.warehouse)
-      setNewWorker({ name: '', email: '', password: '', warehouse: 'MATRIZ', role: 'operator' })
+      setNewWorker({ name: '', email: '', password: '', warehouse: 'MATRIZ', role: 'operator', assigned_areas: [] })
       fetchData()
     } catch (error) {
       console.error(error)
       showMessage('ERROR', 'ERROR: ' + error.message.toUpperCase())
+    }
+  }
+
+  const toggleNewWorkerArea = (areaKey) => {
+    setNewWorker(prev => {
+      const current = Array.isArray(prev.assigned_areas) ? prev.assigned_areas : []
+      const exists = current.includes(areaKey)
+      return {
+        ...prev,
+        assigned_areas: exists ? current.filter(k => k !== areaKey) : [...current, areaKey]
+      }
+    })
+  }
+
+  const handleOpenEditWorker = (worker) => {
+    if (editingWorkerId === worker.id) {
+      setEditingWorkerId(null)
+      return
+    }
+    setEditingWorkerId(worker.id)
+    setDraftAreas(Array.isArray(worker.assigned_areas) ? worker.assigned_areas : [])
+    setDraftRole(worker.role || 'operator')
+  }
+
+  const toggleDraftArea = (areaKey) => {
+    setDraftAreas(prev => prev.includes(areaKey) ? prev.filter(k => k !== areaKey) : [...prev, areaKey])
+  }
+
+  const handleSaveWorkerConfig = async (worker) => {
+    setSavingWorkerConfig(true)
+    try {
+      const updates = { assigned_areas: draftAreas }
+      // Solo un MASTER puede promover o cambiar el rol de otro usuario (sin degradarse a sí mismo por error)
+      if (isAdmin && worker.id !== user?.uid && draftRole && draftRole !== worker.role) {
+        updates.role = draftRole
+        if (draftRole === 'master') {
+          const allPerms = { ...DEFAULT_WORKER_PERMISSIONS }
+          Object.keys(allPerms).forEach(k => { allPerms[k] = true })
+          updates.permissions = allPerms
+        }
+      }
+      await updateDoc(doc(db, 'profiles', worker.id), updates)
+      setWorkers(prev => prev.map(w => w.id === worker.id ? { ...w, ...updates } : w))
+      setEditingWorkerId(null)
+      showMessage('SUCCESS', `ÁREAS Y PERFIL ACTUALIZADOS PARA ${worker.name?.toUpperCase()}`)
+    } catch (err) {
+      console.error(err)
+      showMessage('ERROR', 'ERROR AL ACTUALIZAR USUARIO: ' + err.message.toUpperCase())
+    } finally {
+      setSavingWorkerConfig(false)
     }
   }
 
@@ -732,13 +814,54 @@ export default function Admin() {
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', flex: '1 1 200px' }}>
                     <label style={{ fontSize: '0.65rem', fontWeight: 900, color: '#475569', textTransform: 'uppercase', letterSpacing: '0.15em', marginLeft: '0.5rem' }}>TIPO DE PERFIL</label>
                     <select value={newWorker.role} onChange={e => setNewWorker({...newWorker, role: e.target.value})}
-                      style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '1rem', padding: '1rem 1.25rem', color: 'white', fontWeight: 700, outline: 'none', appearance: 'none', cursor: 'pointer', textTransform:'uppercase' }} required>
+                      style={{ background: '#0b0e14', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '1rem', padding: '1rem 1.25rem', color: 'white', fontWeight: 700, outline: 'none', appearance: 'none', cursor: 'pointer', textTransform:'uppercase' }} required>
                       <option value="operator">OPERADOR</option>
                       <option value="sales">VENTAS (SOLO MONITOR)</option>
                       <option value="maquila">MAQUILA (SOLO CAPTURA)</option>
+                      {isAdmin && <option value="master">MASTER (ADMINISTRADOR GENERAL)</option>}
                     </select>
                   </div>
                 </div>
+
+                {/* Selección múltiple de áreas responsables para módulo INC */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', background: 'rgba(255,255,255,0.02)', padding: '1rem', borderRadius: '1rem', border: '1px solid rgba(255,255,255,0.06)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                    <label style={{ fontSize: '0.65rem', fontWeight: 900, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.12em' }}>
+                      ÁREAS DE TRABAJO RESPONSABLE (SELECCIÓN MÚLTIPLE · INC)
+                    </label>
+                    <span style={{ fontSize: '0.6rem', fontWeight: 900, color: '#38bdf8' }}>
+                      {(newWorker.assigned_areas || []).length} SELECCIONADA(S)
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem', marginTop: '0.25rem' }}>
+                    {INC_WORK_AREAS.map(area => {
+                      const active = (newWorker.assigned_areas || []).includes(area.key)
+                      return (
+                        <button
+                          key={area.key}
+                          type="button"
+                          onClick={() => toggleNewWorkerArea(area.key)}
+                          style={{
+                            padding: '0.45rem 0.8rem',
+                            borderRadius: '0.65rem',
+                            fontSize: '0.68rem',
+                            fontWeight: 900,
+                            textTransform: 'uppercase',
+                            cursor: 'pointer',
+                            transition: 'all 0.15s',
+                            background: active ? area.bg : 'rgba(255,255,255,0.03)',
+                            border: `1.5px solid ${active ? area.color : 'rgba(255,255,255,0.1)'}`,
+                            color: active ? 'white' : '#64748b',
+                            boxShadow: active ? `0 0 12px ${area.color}40` : 'none'
+                          }}
+                        >
+                          {active ? '✓ ' : '+ '}{area.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
                 <button style={{ background: '#dc2626', color: 'white', padding: '1.25rem', borderRadius: '1.25rem', fontWeight: 900, fontSize: '0.85rem', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.75rem', marginTop: '0.5rem', textTransform:'uppercase' }}>
                   REGISTRAR USUARIO
                 </button>
@@ -746,129 +869,266 @@ export default function Admin() {
             </div>
 
             <div className="glass" style={{ padding: '2.5rem', borderRadius: '2rem' }}>
-              <h3 style={{ fontSize: '1.25rem', fontWeight: 900, color: 'white', textTransform: 'uppercase', marginBottom: '2rem' }}>PERSONAL ACTIVO</h3>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '1.25rem' }}>
-                {workers.map(w => (
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '2rem' }}>
+                <div>
+                  <h3 style={{ fontSize: '1.25rem', fontWeight: 900, color: 'white', textTransform: 'uppercase', margin: 0 }}>PERSONAL ACTIVO</h3>
+                  <p style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: 700, marginTop: '0.25rem', textTransform: 'uppercase' }}>
+                    ASIGNA MÚLTIPLES ÁREAS DE TRABAJO (INC) O DESIGNA OTRO USUARIO MASTER
+                  </p>
+                </div>
+                <span style={{ fontSize: '0.65rem', fontWeight: 900, color: '#38bdf8', background: 'rgba(56,189,248,0.12)', border: '1px solid rgba(56,189,248,0.3)', padding: '0.35rem 0.75rem', borderRadius: '999px' }}>
+                  {workers.length} USUARIOS
+                </span>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))', gap: '1.25rem' }}>
+                {workers.map(w => {
+                  const userAreas = Array.isArray(w.assigned_areas) ? w.assigned_areas : []
+                  const isEditing = editingWorkerId === w.id
+                  const isSelf = w.id === user?.uid
+                  const isWorkerMaster = w.role === 'master'
+                  return (
                   <div key={w.id} style={{
-                    background: 'rgba(255,255,255,0.02)',
-                    padding: '1.25rem 1.5rem',
+                    background: isEditing ? 'rgba(59,130,246,0.06)' : 'rgba(255,255,255,0.02)',
+                    padding: '1.25rem 1.35rem',
                     borderRadius: '1.25rem',
-                    border: '1px solid rgba(255,255,255,0.06)',
+                    border: isEditing ? '1.5px solid rgba(59,130,246,0.5)' : isWorkerMaster ? '1px solid rgba(168,85,247,0.35)' : '1px solid rgba(255,255,255,0.06)',
                     display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '1rem',
+                    flexDirection: 'column',
+                    gap: '0.85rem',
                     minWidth: 0,
                     overflow: 'hidden'
                   }}>
-                    {/* Contenedor de usuario (Avatar + Textos con truncamiento seguro) */}
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.875rem', flex: 1, minWidth: 0, overflow: 'hidden' }}>
-                      <div style={{
-                        width: '42px',
-                        height: '42px',
-                        borderRadius: '50%',
-                        background: 'linear-gradient(135deg,#ef4444,#b91c1c)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        fontWeight: 900,
-                        color: 'white',
-                        fontSize: '1.1rem',
-                        flexShrink: 0,
-                        boxShadow: '0 4px 12px rgba(239,68,68,0.25)'
-                      }}>
-                        {w.name?.charAt(0) || 'U'}
-                      </div>
-                      <div style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
-                        <p style={{
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.85rem', minWidth: 0 }}>
+                      {/* Contenedor de usuario */}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.875rem', flex: 1, minWidth: 0, overflow: 'hidden' }}>
+                        <div style={{
+                          width: '42px',
+                          height: '42px',
+                          borderRadius: '50%',
+                          background: isWorkerMaster ? 'linear-gradient(135deg,#9333ea,#6b21a8)' : 'linear-gradient(135deg,#ef4444,#b91c1c)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
                           fontWeight: 900,
                           color: 'white',
-                          fontSize: '0.88rem',
-                          whiteSpace: 'nowrap',
-                          textOverflow: 'ellipsis',
-                          overflow: 'hidden',
-                          textTransform: 'uppercase',
-                          letterSpacing: '0.02em',
-                          margin: 0
-                        }} title={w.name}>
-                          {w.name}
-                        </p>
-                        <p style={{
-                          fontSize: '0.68rem',
-                          color: '#94a3b8',
-                          fontWeight: 600,
-                          marginTop: '0.2rem',
-                          whiteSpace: 'nowrap',
-                          textOverflow: 'ellipsis',
-                          overflow: 'hidden',
-                          margin: '0.2rem 0 0 0'
-                        }} title={w.email}>
-                          {w.email}
-                        </p>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', marginTop: '0.35rem', flexWrap: 'wrap' }}>
-                          <span style={{
-                            padding: '0.15rem 0.45rem',
-                            borderRadius: '0.35rem',
-                            fontSize: '0.58rem',
-                            fontWeight: 900,
-                            background: 'rgba(239,68,68,0.15)',
-                            color: '#ef4444',
-                            border: '1px solid rgba(239,68,68,0.25)',
-                            whiteSpace: 'nowrap',
-                            textTransform: 'uppercase'
-                          }}>
-                            {w.role === 'sales' ? 'VENTAS' : w.role === 'maquila' ? 'MAQUILA' : 'OPERADOR'}
-                          </span>
-                          <span style={{
-                            padding: '0.15rem 0.45rem',
-                            borderRadius: '0.35rem',
-                            fontSize: '0.58rem',
-                            fontWeight: 800,
-                            background: 'rgba(255,255,255,0.05)',
-                            color: '#cbd5e1',
-                            border: '1px solid rgba(255,255,255,0.08)',
-                            whiteSpace: 'nowrap',
-                            textTransform: 'uppercase'
-                          }}>
-                            ALMACÉN: <b style={{ color: 'white' }}>{w.warehouse || 'MATRIZ'}</b>
-                          </span>
+                          fontSize: '1.1rem',
+                          flexShrink: 0,
+                          boxShadow: isWorkerMaster ? '0 4px 12px rgba(147,51,234,0.35)' : '0 4px 12px rgba(239,68,68,0.25)'
+                        }}>
+                          {w.name?.charAt(0) || 'U'}
                         </div>
+                        <div style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
+                          <p style={{
+                            fontWeight: 900,
+                            color: 'white',
+                            fontSize: '0.88rem',
+                            whiteSpace: 'nowrap',
+                            textOverflow: 'ellipsis',
+                            overflow: 'hidden',
+                            textTransform: 'uppercase',
+                            letterSpacing: '0.02em',
+                            margin: 0
+                          }} title={w.name}>
+                            {w.name} {isSelf ? '(TÚ)' : ''}
+                          </p>
+                          <p style={{
+                            fontSize: '0.68rem',
+                            color: '#94a3b8',
+                            fontWeight: 600,
+                            whiteSpace: 'nowrap',
+                            textOverflow: 'ellipsis',
+                            overflow: 'hidden',
+                            margin: '0.2rem 0 0 0'
+                          }} title={w.email}>
+                            {w.email}
+                          </p>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', marginTop: '0.35rem', flexWrap: 'wrap' }}>
+                            <span style={{
+                              padding: '0.15rem 0.45rem',
+                              borderRadius: '0.35rem',
+                              fontSize: '0.58rem',
+                              fontWeight: 900,
+                              background: isWorkerMaster ? 'rgba(168,85,247,0.2)' : 'rgba(239,68,68,0.15)',
+                              color: isWorkerMaster ? '#c084fc' : '#ef4444',
+                              border: `1px solid ${isWorkerMaster ? 'rgba(168,85,247,0.4)' : 'rgba(239,68,68,0.25)'}`,
+                              whiteSpace: 'nowrap',
+                              textTransform: 'uppercase'
+                            }}>
+                              {isWorkerMaster ? '👑 MASTER' : w.role === 'sales' ? 'VENTAS' : w.role === 'maquila' ? 'MAQUILA' : 'OPERADOR'}
+                            </span>
+                            <span style={{
+                              padding: '0.15rem 0.45rem',
+                              borderRadius: '0.35rem',
+                              fontSize: '0.58rem',
+                              fontWeight: 800,
+                              background: 'rgba(255,255,255,0.05)',
+                              color: '#cbd5e1',
+                              border: '1px solid rgba(255,255,255,0.08)',
+                              whiteSpace: 'nowrap',
+                              textTransform: 'uppercase'
+                            }}>
+                              ALMACÉN: <b style={{ color: 'white' }}>{w.warehouse || 'MATRIZ'}</b>
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Botones de acción */}
+                      <div style={{ display: 'flex', gap: '0.4rem', flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditWorker(w)}
+                          style={{
+                            background: isEditing ? 'rgba(59,130,246,0.25)' : 'rgba(56,189,248,0.1)',
+                            border: `1px solid ${isEditing ? '#3b82f6' : 'rgba(56,189,248,0.3)'}`,
+                            padding: '0.5rem 0.75rem',
+                            borderRadius: '0.7rem',
+                            color: '#60a5fa',
+                            cursor: 'pointer',
+                            fontWeight: 900,
+                            fontSize: '0.65rem',
+                            textTransform: 'uppercase',
+                            whiteSpace: 'nowrap'
+                          }}
+                          title="ASIGNAR ÁREAS DE TRABAJO Y ROL"
+                        >
+                          {isEditing ? 'CERRAR' : '⚙️ ÁREAS / ROL'}
+                        </button>
+
+                        {!isSelf && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteWorker(w.id, w.name)}
+                            style={{
+                              background: 'rgba(239,68,68,0.08)',
+                              border: '1px solid rgba(239,68,68,0.2)',
+                              padding: '0.5rem 0.75rem',
+                              borderRadius: '0.7rem',
+                              color: '#ef4444',
+                              cursor: 'pointer',
+                              fontWeight: 900,
+                              fontSize: '0.65rem',
+                              textTransform: 'uppercase',
+                              whiteSpace: 'nowrap'
+                            }}
+                            title="REVOCAR ACCESO"
+                          >
+                            ELIMINAR
+                          </button>
+                        )}
                       </div>
                     </div>
 
-                    {/* Botón de acción con margen y contenedor propio aislado */}
-                    <div style={{ flexShrink: 0, marginLeft: 'auto' }}>
-                      <button
-                        onClick={() => handleDeleteWorker(w.id, w.name)}
-                        style={{
-                          background: 'rgba(239,68,68,0.08)',
-                          border: '1px solid rgba(239,68,68,0.2)',
-                          padding: '0.6rem 0.9rem',
-                          borderRadius: '0.75rem',
-                          color: '#ef4444',
-                          cursor: 'pointer',
-                          fontWeight: 900,
-                          fontSize: '0.7rem',
-                          letterSpacing: '0.05em',
-                          textTransform: 'uppercase',
-                          transition: 'all 0.2s',
-                          whiteSpace: 'nowrap'
-                        }}
-                        onMouseEnter={e => {
-                          e.currentTarget.style.background = 'rgba(239,68,68,0.2)'
-                          e.currentTarget.style.borderColor = 'rgba(239,68,68,0.4)'
-                        }}
-                        onMouseLeave={e => {
-                          e.currentTarget.style.background = 'rgba(239,68,68,0.08)'
-                          e.currentTarget.style.borderColor = 'rgba(239,68,68,0.2)'
-                        }}
-                        title="REVOCAR ACCESO"
-                      >
-                        ELIMINAR
-                      </button>
+                    {/* Chips de áreas asignadas actualmente */}
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem', paddingTop: '0.5rem', borderTop: '1px solid rgba(255,255,255,0.05)' }}>
+                      <span style={{ fontSize: '0.58rem', fontWeight: 900, color: '#64748b', textTransform: 'uppercase', alignSelf: 'center', marginRight: '0.2rem' }}>
+                        ÁREAS INC:
+                      </span>
+                      {userAreas.length === 0 ? (
+                        <span style={{ fontSize: '0.6rem', fontWeight: 800, color: '#475569', fontStyle: 'italic' }}>
+                          Sin áreas asignadas
+                        </span>
+                      ) : (
+                        userAreas.map(areaKey => {
+                          const areaObj = INC_AREA_MAP[areaKey]
+                          return (
+                            <span
+                              key={areaKey}
+                              style={{
+                                fontSize: '0.58rem',
+                                fontWeight: 900,
+                                padding: '0.15rem 0.5rem',
+                                borderRadius: '0.4rem',
+                                background: areaObj?.bg || 'rgba(59,130,246,0.15)',
+                                color: areaObj?.color || '#60a5fa',
+                                border: `1px solid ${areaObj?.border || 'rgba(59,130,246,0.35)'}`,
+                                textTransform: 'uppercase'
+                              }}
+                            >
+                              {areaObj?.label || areaKey}
+                            </span>
+                          )
+                        })
+                      )}
                     </div>
+
+                    {/* Panel expandible para asignar múltiples áreas y cambiar rol / designar MASTER */}
+                    {isEditing && (
+                      <div style={{ background: 'rgba(2,6,23,0.75)', borderRadius: '0.9rem', padding: '0.9rem', border: '1px solid rgba(59,130,246,0.3)', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                        <div>
+                          <span style={{ fontSize: '0.62rem', fontWeight: 900, color: '#94a3b8', textTransform: 'uppercase', display: 'block', marginBottom: '0.45rem' }}>
+                            SELECCIONA UNA O VARIAS ÁREAS DE RESPONSABILIDAD:
+                          </span>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                            {INC_WORK_AREAS.map(area => {
+                              const selected = draftAreas.includes(area.key)
+                              return (
+                                <button
+                                  key={area.key}
+                                  type="button"
+                                  onClick={() => toggleDraftArea(area.key)}
+                                  style={{
+                                    padding: '0.38rem 0.7rem',
+                                    borderRadius: '0.55rem',
+                                    fontSize: '0.64rem',
+                                    fontWeight: 900,
+                                    textTransform: 'uppercase',
+                                    cursor: 'pointer',
+                                    background: selected ? area.bg : 'rgba(255,255,255,0.03)',
+                                    border: `1.5px solid ${selected ? area.color : 'rgba(255,255,255,0.1)'}`,
+                                    color: selected ? 'white' : '#64748b'
+                                  }}
+                                >
+                                  {selected ? '✓ ' : '+ '}{area.label}
+                                </button>
+                              )
+                            })}
+                          </div>
+                        </div>
+
+                        {isAdmin && !isSelf && (
+                          <div>
+                            <label style={{ fontSize: '0.62rem', fontWeight: 900, color: '#c084fc', textTransform: 'uppercase', display: 'block', marginBottom: '0.35rem' }}>
+                              👑 TIPO DE PERFIL / DESIGNAR MASTER:
+                            </label>
+                            <select
+                              value={draftRole}
+                              onChange={e => setDraftRole(e.target.value)}
+                              style={{
+                                width: '100%', background: '#0b0e14', border: '1px solid rgba(168,85,247,0.4)', borderRadius: '0.65rem',
+                                padding: '0.55rem 0.75rem', color: 'white', fontWeight: 800, fontSize: '0.75rem', outline: 'none', cursor: 'pointer', textTransform: 'uppercase'
+                              }}
+                            >
+                              <option value="operator">OPERADOR</option>
+                              <option value="sales">VENTAS</option>
+                              <option value="maquila">MAQUILA</option>
+                              <option value="master">👑 MASTER (PUEDE DESIGNAR CAMBIOS Y PERMISOS)</option>
+                            </select>
+                          </div>
+                        )}
+
+                        <div style={{ display: 'flex', gap: '0.5rem', justifyContent: 'flex-end' }}>
+                          <button
+                            type="button"
+                            onClick={() => setEditingWorkerId(null)}
+                            style={{ padding: '0.5rem 0.9rem', borderRadius: '0.6rem', background: 'rgba(255,255,255,0.06)', border: 'none', color: '#94a3b8', fontSize: '0.68rem', fontWeight: 900, cursor: 'pointer', textTransform: 'uppercase' }}
+                          >
+                            CANCELAR
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingWorkerConfig}
+                            onClick={() => handleSaveWorkerConfig(w)}
+                            style={{ padding: '0.5rem 1.1rem', borderRadius: '0.6rem', background: 'linear-gradient(135deg,#2563eb,#1d4ed8)', border: 'none', color: 'white', fontSize: '0.68rem', fontWeight: 900, cursor: savingWorkerConfig ? 'wait' : 'pointer', textTransform: 'uppercase' }}
+                          >
+                            {savingWorkerConfig ? 'GUARDANDO...' : '✓ GUARDAR ÁREAS / PERFIL'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                ))}
+                  )
+                })}
               </div>
             </div>
           </div>

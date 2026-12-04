@@ -107,13 +107,59 @@ PRINT 1
 `;
 };
 
+const buildIncidentTSPL = (data) => {
+  const { code, incFolio, op, smFolio, opFolio, almacenOrigen, cliente, causa, routeSteps, date } = data;
+  const formattedDate = formatDateDDMMYYYY(date);
+  const safeCode = sanitizeTSPL(code);
+  const safeIncFolio = sanitizeTSPL(incFolio || '');
+  const safeOp = sanitizeTSPL(op);
+  const hasProductionOrder = Boolean(opFolio && String(opFolio).trim());
+  const refLabel = hasProductionOrder ? 'OP' : 'SM (ERP)';
+  const safeRefVal = sanitizeTSPL(hasProductionOrder ? opFolio : smFolio);
+  const safeAlm = sanitizeTSPL(almacenOrigen || 'MATRIZ').substring(0, 14).toUpperCase();
+  const safeCliente = sanitizeTSPL(cliente).substring(0, 34).toUpperCase();
+  const causaLines = wrapTextLines(causa || 'SIN CAUSA ESPECIFICADA', 40, 2);
+
+  const stepsArr = Array.isArray(routeSteps) ? routeSteps : [];
+  const routeFormatted = stepsArr.map(s => `[ ] ${sanitizeTSPL(s).toUpperCase()}`).join(' -> ');
+  const routeLines = wrapTextLines(routeFormatted || '[ ] RUTA SIN DEFINIR', 42, 3);
+
+  return `
+SIZE 4.00, 2.00
+GAP 0.12, 0.00
+DIRECTION 1
+CLS
+TEXT 35, 16, "ROMAN.TTF", 0, 10, 10, "AIRMAN WMS - INCIDENCIA ${safeIncFolio ? `(${safeIncFolio})` : '(INC)'}"
+TEXT 635, 16, "ROMAN.TTF", 0, 8, 8, "${formattedDate}"
+BAR 35, 42, 740, 3
+QRCODE 545, 55, M, 5, A, 0, "${safeCode}"
+TEXT 505, 220, "ROMAN.TTF", 0, 7, 7, "${safeCode}"
+TEXT 35, 52, "ROMAN.TTF", 0, 10, 10, "PEDIDO: #${safeOp}  |  ${refLabel}: #${safeRefVal}"
+TEXT 35, 82, "ROMAN.TTF", 0, 9, 9, "ALMACEN: ${safeAlm}"
+TEXT 35, 110, "ROMAN.TTF", 0, 9, 9, "CLIENTE: ${safeCliente}"
+TEXT 35, 138, "ROMAN.TTF", 0, 8, 8, "CAUSA: ${causaLines[0] || ''}"
+${causaLines[1] ? `TEXT 35, 158, "ROMAN.TTF", 0, 8, 8, "       ${causaLines[1]}"` : ''}
+BOX 35, 184, 505, 290, 2
+TEXT 45, 192, "ROMAN.TTF", 0, 8, 8, "RUTA DE PROCESOS A SEGUIR:"
+${routeLines[0] ? `TEXT 45, 214, "ROMAN.TTF", 0, 7, 7, "${routeLines[0]}"` : ''}
+${routeLines[1] ? `TEXT 45, 236, "ROMAN.TTF", 0, 7, 7, "${routeLines[1]}"` : ''}
+${routeLines[2] ? `TEXT 45, 258, "ROMAN.TTF", 0, 7, 7, "${routeLines[2]}"` : ''}
+BAR 35, 304, 740, 2
+TEXT 35, 316, "ROMAN.TTF", 0, 8, 8, "ESCANEAR CODIGO QR COMPLETO EN CADA AREA DE LA RUTA"
+TEXT 35, 344, "ROMAN.TTF", 0, 8, 8, "CUIDAR LA VISIBILIDAD DE LA ETIQUETA"
+PRINT 1
+`;
+};
+
 export const printLabel = async (data) => {
-  const { code, description, talla, quantity, qty, op, location, date, cliente, isExternalProcess, cajaNum, totalCajas } = data;
+  const { code, description, talla, quantity, qty, op, location, date, cliente, isExternalProcess, isIncident, cajaNum, totalCajas } = data;
   const finalQty = quantity !== undefined ? quantity : qty;
 
   let commands = '';
 
-  if (isExternalProcess || cliente) {
+  if (isIncident) {
+    commands = buildIncidentTSPL(data);
+  } else if (isExternalProcess || cliente) {
     // Build box legend if multi-box
     const boxLegend = (totalCajas && totalCajas > 1) ? `CAJA ${cajaNum} DE ${totalCajas}` : '';
     // TSPL commands for External Process Label (4.00 x 2.00 inches) — NO COSTS
